@@ -6,10 +6,11 @@
 // tudo "uma API, um endereço e um token" — e é assim que a tela se organiza:
 //
 //   Visão geral    o que está no ar, a fila única de aprovação, o consumo do dia
+//   Como conectar  testar uma chamada na tela; terminal, PowerShell, Postman,
+//                  Power BI, Sheets, Excel, n8n, JS; parâmetros e erros
 //   APIs           catálogo único: leitura (/p), escrita (/w), serviço interno (/gw)
 //   Conjuntos      só admin: quais conjuntos saem por fora, quem pode e quem leu
 //   Tokens         só admin (D-SEG-3): escopo, limites e uso num painel só
-//   Como conectar  Power BI, Sheets, Excel, n8n, REST
 //
 // A aba vai no hash (#apis, #tokens, #conectar) para os endereços antigos
 // redirecionarem para o lugar certo e o link poder ser compartilhado.
@@ -33,6 +34,7 @@ import ConnectTab from './ConnectTab'
 import ApiBuilder from './ApiBuilder'
 import UpstreamDialog from './UpstreamDialog'
 import TokenDialog, { type TokenSaved } from './TokenDialog'
+import { comandos } from './chamadas'
 
 type TabKey = 'visao' | 'apis' | 'conjuntos' | 'tokens' | 'conectar'
 const HASH_TABS: TabKey[] = ['apis', 'conjuntos', 'tokens', 'conectar']
@@ -68,6 +70,7 @@ export default function GatewayApisPage() {
   const [tokenEdit, setTokenEdit] = useState<Credential | 'new' | null>(null)
   const [newToken, setNewToken] = useState<TokenSaved | null>(null)
   const [copied, setCopied] = useState(false)
+  const [copiedCmd, setCopiedCmd] = useState(false)
   const [busyId, setBusyId] = useState<string | null>(null)
 
   const load = useCallback(async () => {
@@ -188,15 +191,17 @@ export default function GatewayApisPage() {
     )
   }
 
+  // "Como conectar" logo depois da visão geral (30/11/2026): no fim da fila ele
+  // passava despercebido, e quem tinha o token não sabia como testar a chamada.
   const tabs: { key: TabKey; label: string; icon: typeof Webhook; count?: number }[] = [
     { key: 'visao', label: 'Visão geral', icon: LayoutGrid },
+    { key: 'conectar', label: 'Como conectar', icon: Link2 },
     { key: 'apis', label: 'APIs', icon: Webhook, count: items.length },
     // Conjuntos e Tokens mostram token: só admin (D-SEG-3).
     ...(isAdmin ? [
       { key: 'conjuntos' as const, label: 'Conjuntos', icon: Database },
       { key: 'tokens' as const, label: 'Tokens', icon: KeyRound, count: credentials?.length },
     ] : []),
-    { key: 'conectar', label: 'Como conectar', icon: Link2 },
   ]
 
   return (
@@ -258,6 +263,27 @@ export default function GatewayApisPage() {
               {copied ? <Check size={15} /> : <Copy size={15} />}
             </button>
           </div>
+          {/* O teste pronto: é o momento em que a pessoa tem o token na mão. */}
+          <p className="mt-2.5 text-[11px] text-zinc-600 dark:text-zinc-400">
+            Para testar agora, no PowerShell{newToken.datasetSlugs?.length ? '' : ' (troque {SEU_DATASET} pelo conjunto)'}:
+          </p>
+          <div className="mt-1 flex items-center gap-2">
+            <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded-lg bg-white px-3 py-2 font-mono text-[11px] dark:bg-zinc-900">
+              {comandos(newToken.datasetSlugs?.[0] ?? '', newToken.token).find((c) => c.key === 'ps')!.codigo}
+            </code>
+            <button onClick={() => {
+              void navigator.clipboard.writeText(comandos(newToken.datasetSlugs?.[0] ?? '', newToken.token!).find((c) => c.key === 'ps')!.codigo)
+              setCopiedCmd(true); setTimeout(() => setCopiedCmd(false), 1500)
+            }}
+              className="shrink-0 rounded-lg border border-warn/50 p-2 text-warn hover:bg-warn-soft dark:text-warn-dark" title="Copiar comando">
+              {copiedCmd ? <Check size={15} /> : <Copy size={15} />}
+            </button>
+          </div>
+          <p className="mt-1 text-[11px] text-zinc-500">
+            No Git Bash, troque <code className="font-mono">curl.exe</code> por <code className="font-mono">curl</code>.
+            Colar o link no navegador não funciona: o token vai no cabeçalho.{' '}
+            <button onClick={() => go('conectar')} className="font-medium text-info hover:underline dark:text-info-dark">Testar na tela</button>
+          </p>
           <button onClick={() => setNewToken(null)} className="mt-2 text-[11px] text-zinc-500 underline">
             Já copiei, pode esconder
           </button>
