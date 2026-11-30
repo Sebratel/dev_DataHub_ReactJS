@@ -35,7 +35,8 @@ function withUnknown(known: { slug: string; name: string }[], picked: string[]) 
 const toggle = (list: string[], s: string) => (list.includes(s) ? list.filter((x) => x !== s) : [...list, s])
 const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x))
 
-export interface TokenSaved { token?: string; warning?: string }
+/** `datasetSlugs`: o escopo de leitura do token novo — o 1º vira o comando de teste. */
+export interface TokenSaved { token?: string; warning?: string; datasetSlugs?: string[] }
 
 export default function TokenDialog({ initial, datasets, writeProducts, upstreams, onClose, onSaved }: {
   initial: Credential | null
@@ -90,7 +91,7 @@ export default function TokenDialog({ initial, datasets, writeProducts, upstream
             warning = `O token foi criado, mas os limites não foram salvos (${errMsg(e)}). Abra a edição dele e salve de novo.`
           }
         }
-        onSaved({ token: r.token, warning })
+        onSaved({ token: r.token, warning, datasetSlugs: slugs })
         return
       }
       await api(`/api/v1/credentials/${initial.id}`, {
