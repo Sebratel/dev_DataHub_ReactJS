@@ -132,6 +132,8 @@ export async function runAgent(o: {
   exec: (call: AiToolCall) => Promise<ToolOutcome>
   onToolStart?: (call: AiToolCall) => void
   onOutcome?: (call: AiToolCall, outcome: ToolOutcome) => void
+  /** O rastro até aqui, depois de cada ferramenta — é o andamento que a tela mostra a quem volta. */
+  onStep?: (trace: TraceStep[]) => void
 }): Promise<AgentResult> {
   const { provider, system, messages, tools } = o
   const trace: TraceStep[] = []
@@ -160,6 +162,7 @@ export async function runAgent(o: {
           ? { sql: curto(String(call.input.sql), MAX_SQL_NO_RASTRO) } : {}),
       })
       results.push({ toolCallId: call.id, content: outcome.content, isError: outcome.isError })
+      o.onStep?.([...trace])
     }
     messages.push(provider.toolResultMessage(results))
   }

@@ -129,6 +129,7 @@ export async function responder(o: {
   onToolStart?: (call: AiToolCall) => void
   onChart?: (chart: Record<string, unknown>) => void
   onNotebook?: (nb: { slug: string; name: string }) => void
+  onStep?: (trace: TraceStep[]) => void
 }): Promise<Resposta> {
   const charts: Record<string, unknown>[] = []
   const notebooks: { slug: string; name: string }[] = []
@@ -141,6 +142,7 @@ export async function responder(o: {
     maxMs: config.ai.maxSeconds * 1000,
     exec: (call) => executeTool(call.name, call.input, o.user),
     onToolStart: o.onToolStart,
+    onStep: o.onStep,
     onOutcome: (_call, outcome: ToolOutcome) => {
       if (outcome.chart) { charts.push(outcome.chart); o.onChart?.(outcome.chart) }
       if (outcome.notebook) { notebooks.push(outcome.notebook); o.onNotebook?.(outcome.notebook) }
