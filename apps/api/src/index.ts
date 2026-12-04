@@ -9,6 +9,7 @@ import { runMigrations, isDbAvailable, startDbWatch } from './db/pool.js'
 import { createApp } from './app.js'
 import express from 'express'
 import { reloadAiProviders } from './modules/ai/providerStore.js'
+import { encerrarRespostasInterrompidas } from './modules/ai/aiRouter.js'
 import { reloadUpstreams } from './modules/gateway/upstreams.js'
 import { startScheduler, startHealthChecks } from './modules/sync/scheduler.js'
 import { reindexEmbeddings } from './modules/ai/embeddings.js'
@@ -169,6 +170,12 @@ async function bootComBanco(): Promise<void> {
     await loadSlugAliases()
       .then((n) => { if (n) console.log(`[nomes] ${n} apelido(s) de conjunto carregado(s).`) })
       .catch((e) => console.warn(`[nomes] falha ao carregar apelidos: ${(e as Error).message}`))
+    // Respostas da IA (e avaliações) que estavam rodando no processo que
+    // morreu: ninguém mais as termina. Sem isto a conversa ficaria em
+    // "trabalhando" para sempre e a tela esperaria uma resposta que não vem.
+    await encerrarRespostasInterrompidas()
+      .then((n) => { if (n) console.log(`[ai] ${n} resposta(s) interrompida(s) fechada(s) no boot.`) })
+      .catch((e) => console.warn(`[ai] falha ao fechar respostas interrompidas: ${(e as Error).message}`))
     // Masters concedidos pela tela — a checagem é contra um Set em memória.
     await reloadMasterAdmins().catch((e) =>
       console.warn(`[auth] carga inicial de masters falhou: ${(e as Error).message}`))

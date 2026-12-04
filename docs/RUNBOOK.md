@@ -579,6 +579,12 @@ cujo conjunto não está instalado é "pulada". Rode depois de trocar de modelo,
 conhecimento: é o que diz se melhorou. As perguntas da avaliação nunca entram no conhecimento
 (vazaria o gabarito).
 
+**Sair da tela não para a resposta (desde 04/12/2026, migration 049):** a mensagem da IA nasce
+no começo com `messages.status = 'running'`, grava o rastro passo a passo e termina em `done` ou
+`error`. A conexão SSE é só a janela do andamento — se cai, a execução segue. A tela reabre a
+última conversa (sessionStorage) e confere a cada 2,5 s até terminar. Uma resposta por vez por
+conversa (409). Linha `running` de processo que morreu é fechada no boot e ao abrir a conversa.
+
 **Para ensinar uma regra nova:** se vale para uma tabela do Voalle, acrescente em
 `CONHECIMENTO_TABELAS` (código, revisado em PR); se é de um conjunto só, use as notas da equipe.
 

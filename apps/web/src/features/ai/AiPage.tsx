@@ -13,7 +13,8 @@ import { useConfirm } from '@/components/Dialogs'
 import WidgetCard from '@/features/dashboards/WidgetCard'
 import Markdown from '@/features/notebooks/markdown'
 
-interface Conversation { id: string; title: string }
+/** `running`: a resposta desta conversa ainda está sendo produzida no servidor. */
+interface Conversation { id: string; title: string; running?: boolean }
 interface ChartDef {
   type: WidgetType; title: string; datasetSlug: string
   dimension: string | null
@@ -50,7 +51,47 @@ interface ChatMessage {
   trace?: TraceStep[]
   limitReached?: boolean
   notebooks?: NotebookRef[]
+  /**
+   * 'running': o servidor ainda está produzindo a resposta — mesmo que ninguém
+   * esteja olhando (04/12/2026: sair da tela não para mais a resposta). A tela
+   * mostra o andamento gravado e confere de novo até terminar.
+   */
+  status?: 'running' | 'done' | 'error'
 }
+
+interface MensagemDaApi {
+  id: string; role: 'user' | 'assistant'; content: string
+  chart: ChartDef[] | null; trace: TraceStep[] | null; status?: ChatMessage['status']
+}
+
+function daApi(m: MensagemDaApi): ChatMessage {
+  return {
+    id: m.id, role: m.role, content: m.content,
+    charts: m.chart ?? undefined,
+    trace: m.trace?.length ? m.trace : undefined,
+    // Conversa reaberta: o rastro já cumpriu o papel de alerta, então vem
+    // fechado. Quem quer investigar abre.
+    limitReached: false,
+    status: m.status ?? 'done',
+  }
+}
+
+// A conversa aberta sobrevive a sair e voltar para a tela (na mesma aba): é
+// assim que quem saiu no meio de uma resposta a encontra de novo. Conveniência
+// de quem está olhando — se o navegador recusar o storage, a tela só abre vazia.
+const CHAVE_CONVERSA = 'datahub-ia-conversa'
+function lerConversaSalva(): string | null {
+  try { return sessionStorage.getItem(CHAVE_CONVERSA) } catch { return null }
+}
+function salvarConversa(id: string | null): void {
+  try {
+    if (id) sessionStorage.setItem(CHAVE_CONVERSA, id)
+    else sessionStorage.removeItem(CHAVE_CONVERSA)
+  } catch { /* sem storage: segue sem lembrar */ }
+}
+
+// Intervalo para conferir uma resposta que roda sem a conexão ao vivo.
+const CONFERIR_A_CADA_MS = 2500
 
 const TOOL_LABEL: Record<string, { icon: typeof Search; label: string }> = {
   search_datasets: { icon: Search, label: 'Procurando conjuntos de dados…' },
@@ -101,43 +142,74 @@ export default function AiPage() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
+  // A conexão ao vivo da pergunta em curso. Sair da tela a fecha — e a
+  // resposta segue no servidor; ao voltar, a conversa mostra o andamento.
+  const streamRef = useRef<AbortController | null>(null)
+  const ativoRef = useRef<string | null>(null)
+  useEffect(() => { ativoRef.current = activeId }, [activeId])
+  useEffect(() => () => streamRef.current?.abort(), [])
+
+  const recarregarLista = () => {
+    api<{ conversations: Conversation[] }>('/api/v1/ai/conversations')
+      .then((r) => setConversations(r.conversations)).catch(() => {})
+  }
 
   useEffect(() => {
     api<{ conversations: Conversation[] }>('/api/v1/ai/conversations')
-      .then((r) => setConversations(r.conversations))
+      .then((r) => {
+        setConversations(r.conversations)
+        // Voltou para a tela: reabre a conversa de antes — é onde está a
+        // resposta que continuou rodando.
+        const salva = lerConversaSalva()
+        if (salva && r.conversations.some((c) => c.id === salva)) void openConversation(salva)
+      })
       .catch(() => {})
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
-  async function openConversation(id: string) {
-    setActiveId(id)
-    setError(null)
+  /** `silencioso`: conferência de andamento — não troca a conversa nem mostra erro. */
+  async function openConversation(id: string, silencioso = false) {
+    if (!silencioso) {
+      setActiveId(id)
+      setError(null)
+      salvarConversa(id)
+    }
     try {
-      const r = await api<{ messages: {
-        id: string; role: 'user' | 'assistant'; content: string
-        chart: ChartDef[] | null; trace: TraceStep[] | null
-      }[] }>(`/api/v1/ai/conversations/${id}`)
-      setMessages(r.messages.map((m) => ({
-        id: m.id, role: m.role, content: m.content,
-        charts: m.chart ?? undefined,
-        trace: m.trace ?? undefined,
-        // Conversa reaberta: o rastro já cumpriu o papel de alerta, então vem
-        // fechado. Quem quer investigar abre.
-        limitReached: false,
-      })))
+      const r = await api<{ messages: MensagemDaApi[] }>(`/api/v1/ai/conversations/${id}`)
+      // a pessoa trocou de conversa enquanto a conferência ia e voltava
+      if (silencioso && ativoRef.current !== id) return
+      setMessages(r.messages.map(daApi))
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Falha ao carregar conversa.')
+      if (!silencioso) setError(e instanceof Error ? e.message : 'Falha ao carregar conversa.')
     }
   }
+
+  // Resposta rodando sem a conexão ao vivo (a pessoa saiu e voltou, ou a
+  // conexão caiu): confere a conversa até ela terminar.
+  const respondendo = messages.some((m) => m.status === 'running')
+  useEffect(() => {
+    if (!activeId || busy || !respondendo) return undefined
+    const t = setInterval(() => { void openConversation(activeId, true) }, CONFERIR_A_CADA_MS)
+    return () => clearInterval(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId, busy, respondendo])
+  // Terminou: a lista tira o "respondendo" da conversa.
+  const estavaRespondendo = useRef(false)
+  useEffect(() => {
+    if (estavaRespondendo.current && !respondendo) recarregarLista()
+    estavaRespondendo.current = respondendo
+  }, [respondendo])
 
   async function newConversation(): Promise<string | null> {
     try {
       const r = await api<{ id: string; title: string }>('/api/v1/ai/conversations', { method: 'POST' })
       setConversations((c) => [{ id: r.id, title: r.title }, ...c])
       setActiveId(r.id)
+      salvarConversa(r.id)
       setMessages([])
       return r.id
     } catch (e) {
@@ -150,12 +222,12 @@ export default function AiPage() {
     if (!(await confirm({ title: 'Excluir conversa', message: 'Excluir esta conversa?', danger: true, confirmLabel: 'Excluir' }))) return
     await api(`/api/v1/ai/conversations/${id}`, { method: 'DELETE' }).catch(() => {})
     setConversations((c) => c.filter((x) => x.id !== id))
-    if (activeId === id) { setActiveId(null); setMessages([]) }
+    if (activeId === id) { setActiveId(null); setMessages([]); salvarConversa(null) }
   }
 
   async function send() {
     const text = input.trim()
-    if (!text || busy) return
+    if (!text || busy || respondendo) return
     let convId = activeId
     if (!convId) {
       convId = await newConversation()
@@ -165,8 +237,13 @@ export default function AiPage() {
     setBusy(true)
     setError(null)
     setMessages((m) => [...m, { id: `u-${m.length}`, role: 'user', content: text }])
-    const pendingId = `a-pending`
-    setMessages((m) => [...m, { id: pendingId, role: 'assistant', content: '', progress: [] }])
+    // Id provisório até o servidor dizer qual é o da resposta ('started').
+    let pendingId = `a-pending`
+    setMessages((m) => [...m, { id: pendingId, role: 'assistant', content: '', progress: [], status: 'running' }])
+    const ctrl = new AbortController()
+    streamRef.current = ctrl
+    let respostaNoServidor = false
+    let terminou = false
 
     try {
       // Passa pela fachada: no modo Firebase o token é renovado sob demanda,
@@ -176,6 +253,7 @@ export default function AiPage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ text }),
+        signal: ctrl.signal,
       })
       if (!res.ok || !res.body) {
         throw new Error(((await res.json()) as { error?: string }).error || `Erro ${res.status}`)
@@ -197,20 +275,31 @@ export default function AiPage() {
           if (!eventLine || !dataLine) continue
           const event = eventLine.slice(7).trim()
           const data = JSON.parse(dataLine.slice(6))
-          if (event === 'tool') {
+          // O id atual fica numa constante: o updater roda depois, e `pendingId` muda no 'started'.
+          const alvo = pendingId
+          if (event === 'started') {
+            // A resposta já existe no servidor: daqui em diante ela termina
+            // mesmo que esta conexão caia, e a lista mostra "respondendo".
+            respostaNoServidor = true
+            pendingId = String(data.id)
+            setMessages((m) => m.map((msg) => (msg.id === alvo ? { ...msg, id: pendingId } : msg)))
+            recarregarLista()
+          } else if (event === 'tool') {
             const label = rotuloDoPasso(data.name, data.input)
-            setMessages((m) => m.map((msg) => msg.id === pendingId
+            setMessages((m) => m.map((msg) => msg.id === alvo
               ? { ...msg, progress: [...(msg.progress ?? []), label] } : msg))
           } else if (event === 'chart') {
             charts.push(data as ChartDef)
           } else if (event === 'done') {
-            setMessages((m) => m.map((msg) => msg.id === pendingId
+            terminou = true
+            setMessages((m) => m.map((msg) => msg.id === alvo
               ? {
                   id: data.id, role: 'assistant', content: data.text,
                   charts: data.charts?.length ? data.charts : undefined,
                   trace: data.trace?.length ? (data.trace as TraceStep[]) : undefined,
                   limitReached: !!data.limitReached,
                   notebooks: data.notebooks?.length ? (data.notebooks as NotebookRef[]) : undefined,
+                  status: 'done',
                 }
               : msg))
           } else if (event === 'error') {
@@ -219,12 +308,23 @@ export default function AiPage() {
         }
       }
       // Atualiza o título na lista (primeira mensagem vira título).
-      api<{ conversations: Conversation[] }>('/api/v1/ai/conversations')
-        .then((r) => setConversations(r.conversations)).catch(() => {})
+      recarregarLista()
+      // A conexão acabou sem o fim (um proxy cortou, por exemplo): a resposta
+      // segue no servidor, e a conferência periódica a traz.
+      if (respostaNoServidor && !terminou) void openConversation(convId, true)
     } catch (e) {
-      setMessages((m) => m.filter((msg) => msg.id !== pendingId))
-      setError(e instanceof Error ? e.message : 'Falha ao enviar mensagem.')
+      // Saiu da tela: nada a fazer aqui — a resposta continua no servidor.
+      if ((e as Error).name === 'AbortError') return
+      if (respostaNoServidor) {
+        // A resposta existe no servidor (terminou com erro ou segue rodando): a
+        // conversa gravada é a fonte da verdade, com o motivo do erro dentro.
+        void openConversation(convId, true)
+      } else {
+        setMessages((m) => m.filter((msg) => msg.id !== pendingId))
+        setError(e instanceof Error ? e.message : 'Falha ao enviar mensagem.')
+      }
     } finally {
+      if (streamRef.current === ctrl) streamRef.current = null
       setBusy(false)
     }
   }
@@ -251,6 +351,11 @@ export default function AiPage() {
               <button onClick={() => void openConversation(c.id)} className="min-w-0 flex-1 truncate text-left">
                 {c.title}
               </button>
+              {c.running && (
+                <span title="Ainda respondendo — pode sair da tela, a resposta continua">
+                  <Loader2 size={12} className="shrink-0 animate-spin text-zinc-400" />
+                </span>
+              )}
               <button onClick={() => void removeConversation(c.id)}
                 className="hidden text-zinc-300 hover:text-red-500 group-hover:block dark:text-zinc-600">
                 <Trash2 size={13} />
@@ -302,9 +407,17 @@ export default function AiPage() {
                         </span>
                       ))}
                       {m.progress.length === 0 && <span className="flex items-center gap-2 text-xs"><Loader2 size={12} className="animate-spin" /> Pensando…</span>}
+                      <span className="text-[11px] text-zinc-400">Pode sair desta tela: a resposta continua e fica salva nesta conversa.</span>
                     </span>
                   )}
-                  {m.content && (m.role === 'user'
+                  {/* Rodando sem a conexão ao vivo (saiu e voltou): o andamento gravado no servidor. */}
+                  {!m.progress && m.status === 'running' && <Andamento trace={m.trace} />}
+                  {m.content && m.status === 'error' && (
+                    <p className="flex items-start gap-1.5 text-sm text-crit dark:text-crit-dark">
+                      <AlertTriangle size={14} className="mt-0.5 shrink-0" /> {m.content}
+                    </p>
+                  )}
+                  {m.content && m.status !== 'error' && (m.role === 'user'
                     ? <p className="whitespace-pre-wrap">{m.content}</p>
                     : <Markdown source={m.content} className="text-sm text-zinc-800 dark:text-zinc-200" />)}
                   {m.notebooks && (
@@ -317,7 +430,7 @@ export default function AiPage() {
                       ))}
                     </div>
                   )}
-                  {m.trace && <TraceBlock trace={m.trace} aberto={!!m.limitReached} />}
+                  {m.trace && m.status !== 'running' && <TraceBlock trace={m.trace} aberto={!!m.limitReached} />}
                   {m.charts && (
                     <div className="mt-3 grid gap-3">
                       {m.charts.map((c, i) => (
@@ -343,16 +456,43 @@ export default function AiPage() {
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send() } }}
             rows={2}
-            placeholder="Ex.: qual a taxa de cancelamento dos últimos 6 meses? Compare com a inadimplência."
+            placeholder={respondendo
+              ? 'Respondendo a pergunta anterior… pode escrever a próxima e enviar quando terminar.'
+              : 'Ex.: qual a taxa de cancelamento dos últimos 6 meses? Compare com a inadimplência.'}
             className="flex-1 resize-none rounded-xl border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-accent dark:border-zinc-700 dark:bg-zinc-900"
           />
-          <button onClick={() => void send()} disabled={busy || !input.trim()}
+          <button onClick={() => void send()} disabled={busy || respondendo || !input.trim()}
+            title={respondendo ? 'Uma resposta por vez nesta conversa' : undefined}
             className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent text-zinc-950 hover:bg-accent-hover disabled:opacity-50">
-            {busy ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} />}
+            {busy || respondendo ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} />}
           </button>
         </div>
       </div>
     </div>
+  )
+}
+
+// Resposta que segue rodando no servidor sem a conexão ao vivo — a pessoa saiu
+// da tela e voltou. Mostra os passos já gravados e que ainda está trabalhando;
+// a tela confere de novo a cada poucos segundos até o texto chegar.
+function Andamento({ trace }: { trace?: TraceStep[] }) {
+  const passos = trace ?? []
+  return (
+    <span className="flex flex-col gap-1 text-zinc-500">
+      {passos.map((t, i) => (
+        <span key={i} className={clsx('flex items-center gap-2 text-xs', t.erro && 'text-crit dark:text-crit-dark')}>
+          {t.erro ? <AlertTriangle size={11} /> : '✓'}
+          <span className="min-w-0 truncate">
+            {PASSO_LABEL[t.name] ?? t.name}{t.alvo ? ` ${t.alvo}` : ''}
+            {t.detalhe && <span className="ml-1 font-mono text-[10.5px] text-zinc-400">{t.detalhe}</span>}
+          </span>
+        </span>
+      ))}
+      <span className="flex items-center gap-2 text-xs">
+        <Loader2 size={12} className="animate-spin" /> Ainda trabalhando nesta resposta…
+      </span>
+      <span className="text-[11px] text-zinc-400">Pode sair desta tela: a resposta continua e fica salva nesta conversa.</span>
+    </span>
   )
 }
 
