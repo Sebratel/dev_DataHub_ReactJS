@@ -71,6 +71,9 @@ describe('token dos Painéis (dashia)', () => {
     assert.equal(Number(t.payload.exp) - Number(t.payload.iat), 300)
     assert.ok(Math.abs(Number(t.payload.iat) - Date.now() / 1000) < 10)
     assert.equal(abrir(r.body.token!, 'outro-segredo').assinaturaOk, false)
+    // Papel daqui vai junto: o dashia decide se a pessoa entra como admin.
+    assert.deepEqual(t.payload.roles, ['viewer'])
+    assert.equal(t.payload.master, false)
   })
 
   it('DSH-03 login direto (Google): via google; dois pedidos, dois tokens', async () => {
@@ -81,6 +84,18 @@ describe('token dos Painéis (dashia)', () => {
     assert.equal(a.status, 200)
     assert.equal(abrir(a.body.token!).payload.via, 'google')
     assert.notEqual(a.body.token, b.body.token)
+  })
+
+  it('DSH-05 papel no token: admin com roles admin, master com master true', async () => {
+    process.env.DASHIA_SSO_SECRET = SEGREDO_DASHIA
+    const admin = abrir((await pedir(idToken(USERS.admin, { nonce: randomUUID() }))).body.token!).payload
+    assert.ok((admin.roles as string[]).includes('admin'))
+    assert.equal(admin.master, false)
+    const master = abrir((await pedir(idToken(USERS.master, { nonce: randomUUID() }))).body.token!).payload
+    assert.equal(master.master, true)
+    const editor = abrir((await pedir(idToken(USERS.editor, { nonce: randomUUID() }))).body.token!).payload
+    assert.ok(!(editor.roles as string[]).includes('admin'))
+    assert.equal(editor.master, false)
   })
 
   it('DSH-04 sem segredo (ou curto): 503 DASHIA_SSO_OFF', async () => {

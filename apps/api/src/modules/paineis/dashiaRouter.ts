@@ -5,9 +5,12 @@
 //
 // Contrato (dashia, server/hubSso.mjs → verifyDatahubLaunchToken):
 //   HS256 com DASHIA_SSO_SECRET (= DATAHUB_SSO_SECRET de lá),
-//   { iss: 'data-hub', aud: 'dashia', sub, email, name, via, iat, exp }, 300 s,
-//   uso único lá, enviado em ?sso_token= na URL do quadro.
+//   { iss: 'data-hub', aud: 'dashia', sub, email, name, via, roles, master,
+//     iat, exp }, 300 s, uso único lá, enviado em ?sso_token= na URL do quadro.
 // `via` é a origem da sessão DESTE lado: com HUB_ONLY o dashia só aceita 'hub'.
+// `roles`/`master` (desde 08/12/2026): admin ou master daqui entra como admin
+// nos Painéis; quem deixa de ser admin aqui volta a Padrão lá na próxima
+// entrada (só se foi o Data Hub que deu o papel — ver syncDatahubRole no dashia).
 //
 // Sem segredo (ou curto demais para o dashia aceitar): 503 e a tela abre o
 // dashia como antes, sem token.
@@ -28,14 +31,14 @@ export function dashiaSsoConfigured(): boolean {
 }
 
 export function signDashiaToken(
-  u: { email: string; name?: string | null },
+  u: { email: string; name?: string | null; roles?: string[]; master?: boolean },
   via: string,
   now = Math.floor(Date.now() / 1000),
 ): { token: string; exp: number } {
   const exp = now + DASHIA_TOKEN_TTL_S
   const data = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({
     iss: 'data-hub', aud: 'dashia', sub: u.email, email: u.email, name: u.name || u.email,
-    via, iat: now, exp,
+    via, roles: u.roles ?? [], master: !!u.master, iat: now, exp,
     // O dashia marca o token como usado pelo hash: sem isto, dois pedidos no
     // mesmo segundo sairiam iguais e o segundo seria recusado como "já usado".
     jti: randomUUID(),
