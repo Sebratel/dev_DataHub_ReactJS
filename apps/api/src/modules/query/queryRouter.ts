@@ -51,7 +51,12 @@ queryRouter.post('/:slug/query', requireAuth(), async (req, res) => {
     filters: (m.filters ?? []) as import('@datahub/shared').QueryFilter[],
   }))
 
-  const admin = !!req.user?.roles.includes('admin')
+  // Pelo dashia (delegação), sempre como NÃO-admin, igual à API pública: o
+  // painel de lá é compartilhado e guarda o resultado em cache para todos, então
+  // o sensível sai mascarado mesmo quando quem abriu é admin. O ACESSO ao
+  // conjunto continua sendo o da pessoa (canQuery acima).
+  const viaDashia = req.authVia === 'dashia'
+  const admin = !!req.user?.roles.includes('admin') && !viaDashia
   const started = Date.now()
   try {
     const def = (req.body ?? {}) as QueryDef
@@ -70,8 +75,8 @@ queryRouter.post('/:slug/query', requireAuth(), async (req, res) => {
     // aqui. Conta toda consulta; a Auditoria recebe só a 1ª do dia.
     await recordUsage({
       tenant: req.user!.tenant, actor: req.user!.email,
-      resourceType: 'dataset', resourceId: String(ds.id), via: 'query',
-      audit: { action: 'datasets.query', resource: String(ds.slug), ip: req.ip },
+      resourceType: 'dataset', resourceId: String(ds.id), via: viaDashia ? 'dashboard' : 'query',
+      audit: { action: viaDashia ? 'datasets.query.dashia' : 'datasets.query', resource: String(ds.slug), ip: req.ip },
     })
     const typeByKey = new Map(fields.map((f) => [f.key, f.type]))
     const payload: QueryResult = {

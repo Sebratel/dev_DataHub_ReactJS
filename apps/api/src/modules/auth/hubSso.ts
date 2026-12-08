@@ -49,7 +49,7 @@ function sessionKey(): Buffer {
 }
 
 /** Confere forma, algoritmo e assinatura de um JWT HS256. Devolve o payload ou null. */
-function verifyHs256(token: string, key: string | Buffer): Record<string, unknown> | null {
+export function verifyHs256(token: string, key: string | Buffer): Record<string, unknown> | null {
   const parts = token.split('.')
   if (parts.length !== 3) return null
   const [rawHeader, rawPayload, rawSig] = parts
