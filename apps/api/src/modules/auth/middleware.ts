@@ -21,8 +21,11 @@ import { db, isDbAvailable } from '../../db/pool.js'
 import { verifyFirebaseIdToken } from './firebaseToken.js'
 import { isMaster, anyMasterConfigured } from './masterAdmins.js'
 import { verifyHubSession, hubOnlyActive } from './hubSso.js'
+import { verifyDashiaDelegation, dashiaRouteAllowed, DASHIA_ROUTE_MESSAGE } from './dashiaDelegation.js'
 
-export type Via = 'google' | 'hub'
+// 'dashia' = o servidor dos Painéis lendo em nome de quem está logado lá (ver
+// dashiaDelegation.ts). Não é uma sessão de navegador: alcança só leitura.
+export type Via = 'google' | 'hub' | 'dashia'
 const tokenCache = new Map<string, { user: SessionUser; exp: number; via: Via }>()
 const TOKEN_TTL_MS = 5 * 60 * 1000
 
@@ -141,8 +144,10 @@ function looksLikeJwt(token: string): boolean {
 async function getUserFromToken(token: string, req: Request): Promise<{ user: SessionUser; via: Via } | null> {
   const cached = tokenCache.get(token)
   if (cached && cached.exp > Date.now()) {
-    // Só pelo Hub: sessão do Google já em cache também para de valer.
-    if (cached.via !== 'hub' && hubOnlyActive()) {
+    // Só pelo Hub: sessão do Google já em cache também para de valer. A
+    // delegação do dashia não é login direto: o dashia já só aceita quem veio
+    // pelo Hub.
+    if (cached.via === 'google' && hubOnlyActive()) {
       tokenCache.delete(token)
       void registraNegado(req, cached.user.email, 'hub_only', 'google')
       throw new HubOnlyError()
@@ -158,6 +163,15 @@ async function getUserFromToken(token: string, req: Request): Promise<{ user: Se
     const user = await provisionUser({ email: hub.email, name: hub.name })
     cacheToken(token, user, 'hub')
     return { user, via: 'hub' }
+  }
+
+  // O dashia lendo em nome de quem está logado lá. Validade de minutos: o
+  // cache não pode estendê-la.
+  const delegado = verifyDashiaDelegation(token)
+  if (delegado) {
+    const user = await provisionUser({ email: delegado.email, name: delegado.name })
+    cacheToken(token, user, 'dashia', delegado.exp * 1000)
+    return { user, via: 'dashia' }
   }
 
   const claims = await verifyFirebaseIdToken(token)
@@ -188,9 +202,11 @@ async function getUserFromToken(token: string, req: Request): Promise<{ user: Se
 // propagação de mudança de papel igual à do caminho antigo.
 // Sessão montada com o banco FORA (papel só de ADMIN_EMAILS) não entra: senão,
 // quando o banco volta, o editor seguiria como viewer por mais 5 minutos (D-12).
-function cacheToken(token: string, user: SessionUser, via: Via): void {
+// `expMs`: fim da validade do próprio token, quando ela é menor que os 5 min
+// do cache (a delegação do dashia vale 3 min).
+function cacheToken(token: string, user: SessionUser, via: Via, expMs = Infinity): void {
   if (!isDbAvailable()) return
-  tokenCache.set(token, { user, exp: Date.now() + TOKEN_TTL_MS, via })
+  tokenCache.set(token, { user, exp: Math.min(Date.now() + TOKEN_TTL_MS, expMs), via })
   if (tokenCache.size > 1000) {
     const now = Date.now()
     for (const [k, v] of tokenCache) if (v.exp <= now) tokenCache.delete(k)
@@ -246,6 +262,11 @@ export function requireAuth({ role }: { role?: 'master' | 'admin' | 'editor' } =
       sessao = null
     }
     if (!sessao) return res.status(401).json({ error: 'Sessão inválida ou expirada. Entre novamente.' })
+    // A delegação do dashia alcança só as rotas de leitura da lista fechada,
+    // qualquer que seja o papel da pessoa.
+    if (sessao.via === 'dashia' && !dashiaRouteAllowed(req.method, req.originalUrl)) {
+      return res.status(403).json({ error: DASHIA_ROUTE_MESSAGE, code: 'DASHIA_ROUTE' })
+    }
     const user = sessao.user
     void registraSessao(req, user, sessao.via)
     // Banco de metadados fora: o papel vem só de ADMIN_EMAILS (modo degradado),

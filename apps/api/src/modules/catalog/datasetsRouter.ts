@@ -37,8 +37,12 @@ datasetsRouter.use(requireAuth(), (req, res, next) => {
   next()
 })
 
-function isAdmin(req: { user?: { roles: string[] } }): boolean {
-  return !!req.user?.roles.includes('admin')
+// Pela delegação do dashia, o catálogo responde como para um não-admin: sem
+// nome físico e sem campo oculto. A consulta de lá roda mascarada (ver
+// queryRouter), e um campo oculto oferecido no editor falharia ao consultar.
+// QUAIS conjuntos aparecem continua sendo pelo papel real (core/access.ts).
+function isAdmin(req: { user?: { roles: string[] }; authVia?: string }): boolean {
+  return !!req.user?.roles.includes('admin') && req.authVia !== 'dashia'
 }
 
 // information_schema.data_type → tipo amigável do catálogo.
