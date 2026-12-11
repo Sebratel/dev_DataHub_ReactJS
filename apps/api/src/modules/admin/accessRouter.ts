@@ -401,14 +401,18 @@ accessRouter.post('/datasets/grants/bulk', adminOnly, async (req, res) => {
   if (restritos.length) {
     // Mesma inferência do índice único PARCIAL que o POST de um conjunto usa.
     const target = hasTeam
-      ? { col: 'team_id', cast: 'uuid', val: team, conflict: '(dataset_id, team_id) where team_id is not null' }
-      : { col: 'grantee_email', cast: 'text', val: mail, conflict: '(dataset_id, grantee_email) where grantee_email is not null' }
+      ? { col: 'team_id', val: team, conflict: '(dataset_id, team_id) where team_id is not null' }
+      : { col: 'grantee_email', val: mail, conflict: '(dataset_id, grantee_email) where grantee_email is not null' }
+    // Uma linha de VALUES por conjunto, e não unnest(): o mesmo SQL tem de
+    // rodar no MariaDB (D-DSP-4), que não tem unnest — o tradutor converte o
+    // on conflict em ON DUPLICATE KEY UPDATE. $1–$3 se repetem em cada linha.
+    const linhas = restritos.map((_, i) => `($${i + 4}, $1, $2, $3)`).join(', ')
     await db.query(
       `insert into dataset_grants (dataset_id, ${target.col}, can_export, created_by)
-       select unnest($1::uuid[]), $2::${target.cast}, $3::boolean, $4::text
+       values ${linhas}
        on conflict ${target.conflict}
          do update set can_export = excluded.can_export`,
-      [restritos.map((d) => d.id), target.val, exportFlag, req.user!.email],
+      [target.val, exportFlag, req.user!.email, ...restritos.map((d) => d.id)],
     )
     // Trilha por conjunto, com a mesma ação do POST individual: quem procura
     // "quem deu acesso a este conjunto" acha a concessão em lote também.
