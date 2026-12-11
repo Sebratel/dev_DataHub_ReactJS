@@ -8,7 +8,7 @@
 // é também o que torna a ordenação por cabeçalho possível.
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Boxes, GitMerge, Database, Plus, Layers, BadgeCheck, Clock, CalendarClock, Server, Zap, Loader2, ArrowDownUp, Trash2, Tags, Package } from 'lucide-react'
+import { Boxes, GitMerge, Database, Plus, Layers, BadgeCheck, Clock, CalendarClock, Server, Zap, Loader2, ArrowDownUp, Trash2, Tags, Package, Share2 } from 'lucide-react'
 import type { DatasetSummary, DerivedCadenceItem } from '@datahub/shared'
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/store/authStore'
@@ -21,6 +21,7 @@ import TierBadge, { tierOf, type Tier } from '@/components/ui/TierBadge'
 import { DataGrid, Th, Tr, Td, EntityCell, type SortDir } from '@/components/ui/DataGrid'
 import { hoursSince, lagSince, lagTone, lagLabel, type LagTone } from '@/lib/freshness'
 import ScheduleAssignDialog from './ScheduleAssignDialog'
+import ShareAssignDialog from './ShareAssignDialog'
 
 function compact(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} M`
@@ -93,6 +94,7 @@ export default function DatasetsPage() {
   const [datasets, setDatasets] = useState<DatasetSummary[] | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [scheduling, setScheduling] = useState(false)
+  const [sharing, setSharing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
@@ -329,6 +331,14 @@ export default function DatasetsPage() {
               </button>
             )}
             <SearchInput value={query} onChange={setQuery} placeholder="Buscar por nome, slug ou etiqueta…" />
+            {isAdmin && selected.size > 0 && (
+              <button
+                onClick={() => setSharing(true)}
+                className="flex h-[30px] items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-[12px] font-semibold text-zinc-700 transition-colors hover:border-accent hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-200 dark:hover:text-zinc-100"
+              >
+                <Share2 size={13} /> Compartilhar ({selected.size})
+              </button>
+            )}
             {isAdmin && selected.size > 0 && (() => {
               const fontes = (datasets ?? []).filter((d) => selected.has(d.id) && d.kind !== 'derived').length
               const travado = fontes > 0 && !isMaster
@@ -496,6 +506,13 @@ export default function DatasetsPage() {
         <ScheduleAssignDialog
           datasetIds={[...selected]}
           onClose={() => setScheduling(false)}
+          onApplied={() => { setSelected(new Set()); load() }}
+        />
+      )}
+      {sharing && (
+        <ShareAssignDialog
+          datasetIds={[...selected]}
+          onClose={() => setSharing(false)}
           onApplied={() => { setSelected(new Set()); load() }}
         />
       )}
