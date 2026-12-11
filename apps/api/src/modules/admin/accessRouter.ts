@@ -16,6 +16,8 @@
 //                          POST /datasets/:slug/grants        (time OU e-mail + canExport)
 //                          PATCH /datasets/:slug/grants/:id   (canExport)
 //                          DELETE /datasets/:slug/grants/:id
+//   Em lote (admin):       POST /datasets/grants/bulk       (N conjuntos, time OU e-mail)
+//                          POST /datasets/visibility/bulk   (N conjuntos, tenant|private)
 // ─────────────────────────────────────────────────────────────────────────
 import { Router } from 'express'
 import type { Request, Response } from 'express'
@@ -348,6 +350,111 @@ accessRouter.delete('/datasets/:slug/grants/:id', requireManageable(async (req, 
   await audit(req, 'access.dataset.grant.revoke', { type: 'dataset', id: ds.slug })
   res.json({ ok: true })
 }))
+
+// ─── Concessões EM LOTE (admin) ────────────────────────────────
+// O catálogo marca N conjuntos e dá o mesmo acesso a todos de uma vez, como
+// "Agendar atualização". Só admin: a seleção em lote só existe para admin na
+// tela; o dono segue pelo diálogo de Acessos, um conjunto por vez.
+// As rotas têm 3 segmentos (/datasets/grants/bulk), então não colidem com
+// /datasets/:slug/grants nem com /datasets/:slug/grants/:id.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const LOTE_MAX = 2000
+
+// IDs fora do formato são descartados aqui: um id inválido no `any($::uuid[])`
+// derrubaria a consulta inteira com 500, e o front só manda o que foi marcado.
+function idsDoLote(req: Request): string[] {
+  const raw = Array.isArray(req.body?.datasetIds) ? (req.body.datasetIds as unknown[]) : []
+  return [...new Set(raw.map(String).filter((s) => UUID_RE.test(s)))].slice(0, LOTE_MAX)
+}
+
+async function conjuntosDoLote(tenant: string, ids: string[]): Promise<Array<{ id: string; slug: string; visibility: string }>> {
+  return (await db.query(
+    `select d.id, d.slug, d.visibility from datasets d join tenants t on t.id = d.tenant_id
+      where t.slug = $1 and d.id = any($2::uuid[])`,
+    [tenant, ids],
+  )).rows.map((r) => ({ id: String(r.id), slug: String(r.slug), visibility: String(r.visibility) }))
+}
+
+// Concede a um time OU a uma pessoa em todos os conjuntos do lote. Conjunto já
+// aberto à empresa fica de fora: lá a concessão não muda quem lê (o diálogo de
+// Acessos também não concede nesse estado) e a resposta conta quantos eram.
+// Quem já tinha a concessão só tem o "pode exportar" atualizado, como no
+// POST de um conjunto só.
+accessRouter.post('/datasets/grants/bulk', adminOnly, async (req, res) => {
+  const ids = idsDoLote(req)
+  if (!ids.length) return res.status(400).json({ error: 'Selecione ao menos um conjunto.' })
+  const { teamId, email, canExport } = req.body ?? {}
+  const hasTeam = !!teamId
+  const hasEmail = !!email
+  if (hasTeam === hasEmail) {
+    return res.status(400).json({ error: 'Informe exatamente um: teamId OU email.' })
+  }
+  const mail = hasEmail ? String(email).trim().toLowerCase() : ''
+  if (hasEmail && !EMAIL_RE.test(mail)) return res.status(400).json({ error: 'E-mail inválido.' })
+  const team = hasTeam ? await teamInTenant(String(teamId), req.user!.tenant) : null
+  if (hasTeam && !team) return res.status(400).json({ error: 'Time não encontrado neste tenant.' })
+  const exportFlag = canExport !== false // padrão: pode exportar
+
+  const achados = await conjuntosDoLote(req.user!.tenant, ids)
+  const restritos = achados.filter((d) => d.visibility !== 'tenant')
+  if (restritos.length) {
+    // Mesma inferência do índice único PARCIAL que o POST de um conjunto usa.
+    const target = hasTeam
+      ? { col: 'team_id', cast: 'uuid', val: team, conflict: '(dataset_id, team_id) where team_id is not null' }
+      : { col: 'grantee_email', cast: 'text', val: mail, conflict: '(dataset_id, grantee_email) where grantee_email is not null' }
+    await db.query(
+      `insert into dataset_grants (dataset_id, ${target.col}, can_export, created_by)
+       select unnest($1::uuid[]), $2::${target.cast}, $3::boolean, $4::text
+       on conflict ${target.conflict}
+         do update set can_export = excluded.can_export`,
+      [restritos.map((d) => d.id), target.val, exportFlag, req.user!.email],
+    )
+    // Trilha por conjunto, com a mesma ação do POST individual: quem procura
+    // "quem deu acesso a este conjunto" acha a concessão em lote também.
+    for (const d of restritos) {
+      await audit(req, 'access.dataset.grant', { type: 'dataset', id: d.slug },
+        { teamId: team, email: hasEmail ? mail : null, canExport: exportFlag, bulk: true })
+    }
+  }
+  res.json({
+    ok: true,
+    granted: restritos.length,
+    alreadyOpen: achados.length - restritos.length,
+    notFound: ids.length - achados.length,
+  })
+})
+
+// Visibilidade em lote. D-DSP-1 continua valendo (abrir para a empresa é de
+// admin); a rota já é de admin, e a checagem fica por defesa.
+accessRouter.post('/datasets/visibility/bulk', adminOnly, async (req, res) => {
+  const ids = idsDoLote(req)
+  if (!ids.length) return res.status(400).json({ error: 'Selecione ao menos um conjunto.' })
+  const visibility = String(req.body?.visibility ?? '')
+  if (!['tenant', 'private'].includes(visibility)) {
+    return res.status(400).json({ error: "visibility deve ser 'tenant' ou 'private'." })
+  }
+  if (publishBlocked(req.user!, null, visibility)) return res.status(403).json({ error: PUBLICAR_SO_ADMIN })
+
+  const achados = await conjuntosDoLote(req.user!.tenant, ids)
+  const mudam = achados.filter((d) => d.visibility !== visibility)
+  if (mudam.length) {
+    await db.query(
+      'update datasets set visibility = $2, updated_at = now() where id = any($1::uuid[])',
+      [mudam.map((d) => d.id), visibility],
+    )
+    for (const d of mudam) {
+      await audit(req, 'access.dataset.visibility', { type: 'dataset', id: d.slug },
+        { from: d.visibility, visibility, bulk: true })
+    }
+  }
+  res.json({
+    ok: true,
+    changed: mudam.length,
+    unchanged: achados.length - mudam.length,
+    notFound: ids.length - achados.length,
+  })
+})
 
 // ─── Admin master ──────────────────────────────────────────────
 // Duas origens: o ambiente do servidor (raiz de confiança, não removível pela
