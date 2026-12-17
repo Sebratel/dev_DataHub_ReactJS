@@ -23,6 +23,7 @@ import AccessDialog from './AccessDialog'
 import EditDatasetDialog from './EditDatasetDialog'
 import DatasetMetrics from '@/features/metrics/DatasetMetrics'
 import AiKnowledgePanel from './AiKnowledgePanel'
+import NewColumnsPanel from './NewColumnsPanel'
 
 const TYPE_LABEL: Record<string, string> = {
   text: 'Texto', number: 'Número', date: 'Data', bool: 'Sim/Não', json: 'Estruturado',
@@ -393,6 +394,10 @@ export default function DatasetDetailPage() {
             </span>
           )}
         </div>
+        {/* Colunas que a fonte ganhou depois da publicação: publicar sem apagar o conjunto. */}
+        {isAdmin && !derived && dataset.source && (
+          <NewColumnsPanel dataset={dataset} isMaster={isMaster} onChanged={load} />
+        )}
         <div className="overflow-hidden rounded-xl border border-zinc-200 shadow-card dark:border-zinc-800">
           <table className="w-full text-left text-sm">
             <thead className="bg-zinc-50 text-xs text-zinc-500 dark:bg-zinc-900">
