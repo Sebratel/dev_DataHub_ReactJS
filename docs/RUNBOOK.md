@@ -438,9 +438,18 @@ Toda fonte de pacote com `modified` tem `created` como segunda chave. O motor fa
 - `bronze_voalle_financial_receivable_titles`
 
 Em cada uma:
-1. **Atualizar colunas**, incluindo `created`.
+1. **Campos › Conferir colunas da fonte**, marcar `created` e **Publicar** (master).
 2. Em **Regras de atualização**, pôr `created` como segunda chave.
 3. **Recarregar tudo**.
+
+**Coluna nova na tabela de origem** (vale para qualquer conjunto de fonte de banco). Não precisa apagar e publicar de novo:
+1. Abra o conjunto › **Campos › Conferir colunas da fonte** (admin). Aparecem as colunas que a fonte tem e o conjunto ainda não publicou, com o tipo.
+2. Marque as que quer e clique em **Publicar** (só master). O conjunto mantém o id, o nome e quem o consome.
+3. As linhas antigas ficam com a coluna vazia até a próxima leitura:
+   - **snapshot**: enche na próxima sincronização (o painel oferece "Sincronizar agora");
+   - **incremental**: só a recarga completa enche o histórico (o painel oferece "Recarregar tudo agora", master).
+
+A API por trás é `GET /api/v1/datasets/:id/source-columns` (admin) e `POST /api/v1/datasets/:id/reconcile-fields {addColumns}` (master). Coluna que **sumiu** da fonte aparece como aviso no mesmo painel e se resolve em **Regras de atualização › Padronizar**.
 
 Os calculados recalculam sozinhos, pela cascata.
 

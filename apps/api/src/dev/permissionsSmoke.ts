@@ -83,6 +83,8 @@ const EXPECTED: Record<string, Record<string, Level>> = {
     // Diagnóstico é leitura pura do catálogo — não muda nada.
     'GET /auto-incremental': 'admin',
     'GET /:id/auto-incremental': 'admin',
+    // Colunas da fonte × campos publicados — leitura pura, como o diagnóstico.
+    'GET /:id/source-columns': 'admin',
     // Aplicar grava a regra em conjuntos de FONTE (planAll exclui calculados).
     'POST /auto-incremental/apply': 'master',
     // Reconciliar apaga/cria campo e pode zerar a configuração de sync.

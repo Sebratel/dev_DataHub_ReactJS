@@ -4,6 +4,7 @@
 //   GET  /datasets/auto-incremental          diagnostica TODOS   (admin)
 //   GET  /datasets/:id/auto-incremental      diagnostica um      (admin)
 //   POST /datasets/auto-incremental/apply    aplica em lote      (admin MASTER)
+//   GET  /datasets/:id/source-columns        colunas novas/sumidas na fonte (admin)
 //   POST /datasets/:id/reconcile-fields      casa os campos com a fonte
 //                                            (admin MASTER em conjunto de fonte)
 //   POST /datasets/:id/reload                relê a fonte inteira, uma vez
@@ -30,6 +31,7 @@ import { applySyncConfig } from './syncConfig.js'
 import { reconcileFields } from './reconcileFields.js'
 import { requireMasterOnSource } from './masterGuard.js'
 import { getConnector } from '../../connectors/registry.js'
+import { discoverColumns } from '../../connectors/pools.js'
 
 export const autotuneRouter = Router()
 
@@ -168,6 +170,38 @@ autotuneRouter.post('/auto-incremental/apply', ...masterOnly, async (req, res) =
   //   200 = tudo aplicou · 207 = parcial · 422 = nada aplicou
   const status = applied === ids.length ? 200 : applied > 0 ? 207 : 422
   res.status(status).json({ applied, requested: ids.length, results })
+})
+
+// Colunas da fonte × campos publicados de UM conjunto — o que a página do
+// conjunto mostra em "Colunas novas na fonte". Leitura pura (admin): o
+// /:id/auto-incremental também devolve isso, mas analisa índices e a regra de
+// atualização inteira, pesado demais para um botão.
+autotuneRouter.get('/:id/source-columns', ...adminOnly, async (req, res) => {
+  const ds = (await db.query(
+    `select d.id, d.kind, d.connection_id, d.schema_name, d.object_name,
+            case when d.source_config is null then 0 else 1 end as http
+       from datasets d join tenants t on t.id = d.tenant_id
+      where t.slug = $1 and d.id = $2`,
+    [req.user!.tenant, req.params.id],
+  )).rows[0]
+  if (!ds) return res.status(404).json({ error: 'Conjunto de dados não encontrado.' })
+  if (ds.kind === 'derived' || Number(ds.http)) {
+    return res.status(400).json({ error: 'Só conjunto de fonte de banco tem colunas na origem para conferir.' })
+  }
+  const publicadas = new Set((await db.query(
+    'select source_column from dataset_fields where dataset_id = $1', [ds.id],
+  )).rows.map((r) => String(r.source_column)))
+  let cols: { name: string; dataType: string }[]
+  try {
+    cols = await discoverColumns(String(ds.connection_id), String(ds.schema_name), String(ds.object_name))
+  } catch (e) {
+    return res.status(502).json({ error: `Não consegui ler as colunas na fonte: ${(e as Error).message}` })
+  }
+  const existentes = new Set(cols.map((c) => c.name))
+  res.json({
+    novas: cols.filter((c) => !publicadas.has(c.name)).map((c) => ({ name: c.name, dataType: c.dataType })),
+    sumidas: [...publicadas].filter((n) => !existentes.has(n)),
+  })
 })
 
 // Reconcilia os campos publicados com as colunas que a fonte tem hoje: remove
