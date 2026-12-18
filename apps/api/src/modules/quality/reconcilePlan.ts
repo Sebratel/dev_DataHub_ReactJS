@@ -307,6 +307,41 @@ export function sourceDupIdentitySql(
   return { sql: `select count(*) - count(distinct ${distinto}) as dup from ${from}${where}`, params }
 }
 
+/**
+ * Identidade VAZIA na fonte, na mesma janela da contagem: quantas linhas têm
+ * alguma coluna da identidade vazia (n) e em quantas identidades distintas
+ * elas caem (g). A compactação particiona pela identidade, e o "partition by"
+ * trata vazio como valor igual a vazio — então essas n linhas viram g no lake,
+ * e n - g somem a cada compactação. A recarga completa compacta igual: não
+ * resolve. O "distinct" agrupa vazios do mesmo jeito nos dois dialetos, por
+ * isso g é exato também com identidade de várias colunas.
+ *
+ * Separado de sourceDupIdentitySql, que conta só identidades preenchidas: as
+ * duas causas pedem a mesma correção (identidade única e sempre preenchida),
+ * mas a tela e o alerta precisam dizer qual das duas aconteceu.
+ */
+export function sourceEmptyIdentitySql(
+  dialect: Dialect, from: string, plan: { keyField: PlanColumn | null } & Bounds, identity: PlanColumn[],
+): { sql: string; params: string[] } {
+  const q = quoteFor(dialect)
+  const cols = identity.map((c) => q(c.column))
+  const algumaVazia = `(${cols.map((c) => `${c} is null`).join(' or ')})`
+  const { where, params } = sourceWhere(dialect, plan, [algumaVazia])
+  // O Postgres reaproveita $1, $2 na subconsulta; o MySQL (?) precisa dos
+  // parâmetros de novo, na mesma ordem.
+  const todos = dialect === 'mysql' ? [...params, ...params] : params
+  return {
+    sql: `select count(*) as n, (select count(*) from (select distinct ${cols.join(', ')} from ${from}${where}) x) as g ` +
+      `from ${from}${where}`,
+    params: todos,
+  }
+}
+
+/** Linhas que a identidade vazia faz sumir na compactação (n - g, nunca negativo). */
+export function emptyIdentityLoss(n: number, g: number): number {
+  return n > 0 ? Math.max(n - Math.max(g, 1), 0) : 0
+}
+
 /** Linhas que a carga nunca traz: todas as chaves incrementais vazias. */
 export function sourceLostSql(dialect: Dialect, from: string, lost: PlanColumn[]): string {
   const q = quoteFor(dialect)
@@ -372,11 +407,81 @@ export interface DiagnosisInput {
   dupBy: string | null
   hasIdentity: boolean
   keyField: string | null
+  /** Linhas da fonte com as chaves de carga vazias: nunca entram (0 = nenhuma). */
+  lostRows?: number
+  /** Nomes das chaves de carga, para a frase das que nunca entram. */
+  lostKeys?: string | null
+  /** Identidade PREENCHIDA repetida na fonte: linhas a mais que identidades. */
+  dupIdentity?: number
+  /** Linhas que a identidade VAZIA faz sumir na compactação. */
+  emptyIdentityLoss?: number
+  /** Nome da identidade, para as frases de identidade. */
+  identityBy?: string | null
+  /** Fora as causas de cima, total, dias e soma de controle bateram. */
+  otherwiseMatch?: boolean
 }
 
 const n = (v: number) => v.toLocaleString('pt-BR')
 
+/**
+ * Causas que a recarga completa NÃO conserta, porque a recarga segue as mesmas
+ * regras da carga: a passada keyset só avança sobre chave preenchida, e a
+ * compactação guarda uma linha por identidade. Antes desta função o
+ * diagnóstico olhava só o sinal da diferença e mandava "recarregar" também
+ * nesses casos — e com total, dias e soma iguais dizia que "os dias ou a soma
+ * não batem", o que não era verdade. Quem lia tentava a recarga, que nunca
+ * resolvia. Devolve as frases e quantas linhas a menos no lake elas explicam.
+ */
+function causasDeConfiguracao(d: DiagnosisInput): { frases: string[]; explicaFaltando: number } {
+  const frases: string[] = []
+  let explicaFaltando = 0
+  const lost = d.lostRows ?? 0
+  const dup = d.dupIdentity ?? 0
+  const vazia = d.emptyIdentityLoss ?? 0
+  if (lost > 0) {
+    frases.push(`${n(lost)} linha(s) da fonte têm ${d.lostKeys ?? 'a chave de carga'} vazio(s) e nunca entram no lake: ` +
+      'a carga só avança sobre chave preenchida, e a recarga completa segue a mesma regra — recarregar não traz essas linhas. ' +
+      'Para resolver, a carga precisa de uma chave sempre preenchida (por exemplo, o id como 1ª chave e a data de ' +
+      'alteração como 2ª), em Padronizar atualização.')
+  }
+  if (vazia > 0) {
+    explicaFaltando += vazia
+    frases.push(`A identidade (${d.identityBy ?? 'da linha'}) está vazia em parte das linhas da fonte, e a compactação trata ` +
+      `todas as vazias como a mesma linha: ${n(vazia)} linha(s) somem a cada compactação, também na recarga completa. ` +
+      'Para resolver, a identidade tem de ser uma coluna sempre preenchida e única (normalmente o id).')
+  }
+  if (dup > 0) {
+    explicaFaltando += dup
+    frases.push(`A identidade (${d.identityBy ?? 'da linha'}) se repete na fonte: ${n(dup)} linha(s) a mais que identidades ` +
+      'distintas, e a compactação guarda só uma de cada — também na recarga completa. Para resolver, a identidade tem de ' +
+      'ser única (normalmente o id, ou a combinação de colunas que identifica a linha).')
+  }
+  return { frases, explicaFaltando }
+}
+
 export function diagnose(d: DiagnosisInput): string {
+  const dif = d.lakeRows - d.sourceRows
+  if (d.syncMode === 'incremental') {
+    const { frases, explicaFaltando } = causasDeConfiguracao(d)
+    if (frases.length) {
+      if (d.otherwiseMatch) {
+        frases.push('Fora isso, total, dias e soma de controle batem.')
+      } else if (dif < 0 && -dif <= explicaFaltando) {
+        frases.push(`Isso explica as ${n(-dif)} linha(s) a menos no lake.`)
+      } else {
+        // Sobrou diferença que as causas de cima não explicam: ela tem a sua
+        // própria causa, e para essa parte o diagnóstico de sempre vale.
+        const resto = diagnoseCarga({ ...d, lakeRows: dif < 0 ? d.lakeRows + explicaFaltando : d.lakeRows })
+        frases.push(`Além disso: ${resto}`)
+      }
+      return frases.join(' ')
+    }
+  }
+  return diagnoseCarga(d)
+}
+
+/** O diagnóstico pelo sinal da diferença — causas que a recarga conserta. */
+function diagnoseCarga(d: DiagnosisInput): string {
   const dif = d.lakeRows - d.sourceRows
   if (d.syncMode !== 'incremental') {
     return 'Conjunto em snapshot: cada carga relê a fonte inteira, então diferença aqui costuma ser movimento ' +

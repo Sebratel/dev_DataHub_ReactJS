@@ -27,7 +27,7 @@ import { enqueueSync, setAfterSync, normalizaWatermark, type SyncOutcome } from 
 import { notify } from '../alerts/notify.js'
 import { postLoadChecks } from './checks.js'
 import {
-  planReconcile, ineligibleReason, bandOf, quoteFor, AUTOFIX_COOLDOWN_DAYS, sourceCountSql, sourceLostSql, sourceDupIdentitySql, lakeCountSql,
+  planReconcile, ineligibleReason, bandOf, quoteFor, AUTOFIX_COOLDOWN_DAYS, sourceCountSql, sourceLostSql, sourceDupIdentitySql, sourceEmptyIdentitySql, emptyIdentityLoss, lakeCountSql,
   lakeDupSql, diagnose, toBucket, compareBuckets, isMatch, sameSum, timestampLocal,
   type Dialect, type PlanDataset, type PlanRules,
 } from './reconcilePlan.js'
@@ -202,15 +202,24 @@ export async function runReconcile(runId: string): Promise<void> {
       ? Number((await querySource(conn, sourceLostSql(dialect, from, plan.lostCheck))).rows[0]?.n ?? 0)
       : 0
     let dupIdentity = 0
+    // Identidade vazia: some na compactação do mesmo jeito que a repetida.
+    let emptyLoss = 0
     if (plan.identity) {
       const di = sourceDupIdentitySql(dialect, from, bounds, plan.identity)
       dupIdentity = Number((await querySource(conn, di.sql, di.params)).rows[0]?.dup ?? 0)
+      const ev = sourceEmptyIdentitySql(dialect, from, bounds, plan.identity)
+      const r = (await querySource(conn, ev.sql, ev.params)).rows[0]
+      emptyLoss = emptyIdentityLoss(Number(r?.n ?? 0), Number(r?.g ?? 0))
     }
     const sourceMs = Date.now() - t0
 
     // ── Lake ─────────────────────────────────────────────────────────────
     const lake = temLake ? (await duckQuery(lakeCountSql(glob, bounds))).rows.map(toBucket) : []
     const notes = [...plan.notes]
+    if (emptyLoss) {
+      notes.push(`Identidade (${plan.identity!.map((x) => x.key).join(' + ')}) vazia em parte da fonte: ` +
+        `${fmt(emptyLoss)} linha(s) a mais que identidades distintas, contando as vazias como uma só, como a compactação conta.`)
+    }
     if (plan.keyField?.isDate && temLake) {
       const k = `"${plan.keyField.key.replace(/"/g, '""')}"`
       const semData = Number((await duckQuery(
@@ -222,7 +231,12 @@ export async function runReconcile(runId: string): Promise<void> {
     }
 
     const c = compareBuckets(fonte, lake, !!plan.sumField)
-    const ok = isMatch(c, lostRows, dupIdentity)
+    // Gravada junto com a repetida em dup_identity: as duas significam "linhas a
+    // mais que identidades distintas" (vazio conta como uma identidade, como na
+    // compactação), e é por essa coluna que a correção automática sabe que a
+    // recarga não resolve. A frase do diagnóstico separa as duas.
+    const identityExcess = dupIdentity + emptyLoss
+    const ok = isMatch(c, lostRows, identityExcess)
     const porDia = plan.method === 'per-day'
     const diffDays = porDia ? c.diverged : []
     const nomesIdent = plan.identity?.map((x) => x.key).join(' + ') ?? ''
@@ -242,6 +256,9 @@ export async function runReconcile(runId: string): Promise<void> {
         syncMode: ds.plan.syncMode, sourceRows: c.sourceRows, lakeRows: c.lakeRows, lakeDup,
         dupBy: dupKeys?.join(' + ') ?? null, hasIdentity: ds.plan.dedupeKeys.length > 0,
         keyField: plan.keyField?.key ?? null,
+        lostRows, lostKeys: plan.lostCheck?.map((x) => x.key).join(' e ') ?? null,
+        dupIdentity, emptyIdentityLoss: emptyLoss, identityBy: nomesIdent || null,
+        otherwiseMatch: c.sourceRows === c.lakeRows && sameSum(c.sourceSum, c.lakeSum) && c.diverged.length === 0,
       })
       // A recarga completa da madrugada não resolveu: o defeito não é de
       // carga. Quem abre a linha precisa saber que tentar de novo não adianta.
@@ -262,11 +279,11 @@ export async function runReconcile(runId: string): Promise<void> {
        lower, plan.upper, c.sourceRows, c.lakeRows, c.sourceSum, c.lakeSum,
        porDia ? c.daysCompared : null, porDia ? diffDays.length : null,
        JSON.stringify(diffDays.slice(0, 60)), lostRows, JSON.stringify(notes), sourceMs,
-       plan.identity ? dupIdentity : null, lakeDup, diagnosis],
+       plan.identity ? identityExcess : null, lakeDup, diagnosis],
     )
     console.log(`[qualidade] ${ds.row.slug}: ${ok ? 'bate' : 'DIVERGE'} — fonte ${c.sourceRows} × lake ${c.lakeRows}` +
       `${porDia ? `, ${diffDays.length} de ${c.daysCompared} dia(s) diferentes` : ''}${lostRows ? `, ${lostRows} perdida(s)` : ''}` +
-      `${dupIdentity ? `, identidade repetida em ${dupIdentity}` : ''}.`)
+      `${dupIdentity ? `, identidade repetida em ${dupIdentity}` : ''}${emptyLoss ? `, identidade vazia some com ${emptyLoss}` : ''}.`)
 
     const tenantId = String(ds.row.tenant_id)
     const name = String(ds.row.name)
@@ -285,6 +302,10 @@ export async function runReconcile(runId: string): Promise<void> {
       if (dupIdentity) {
         lines.push(`A identidade (${nomesIdent}) não é única na fonte: ${fmt(dupIdentity)} linha(s) a mais que ` +
           'identidades distintas. A compactação guarda só uma de cada.')
+      }
+      if (emptyLoss) {
+        lines.push(`A identidade (${nomesIdent}) está vazia em parte da fonte: ${fmt(emptyLoss)} linha(s) somem na ` +
+          'compactação, que trata todas as vazias como a mesma linha.')
       }
       if (diffDays.length) {
         const amostra = diffDays.slice(0, 5)

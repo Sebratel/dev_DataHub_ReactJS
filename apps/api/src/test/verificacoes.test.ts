@@ -113,6 +113,31 @@ describe('QLD-04 identidade', () => {
     assert.equal(run.dupIdentity, 15, '20 linhas para 5 grupos: 15 somem na compactação')
     assert.deepEqual([run.sourceRows, run.lakeRows], [20, 5])
   })
+
+  it('a conciliação acusa identidade VAZIA na fonte e não manda recarregar (gpon_clients, 12/2026)', async () => {
+    // 10 linhas com identidade preenchida e 6 com ela vazia: a compactação junta
+    // as 6 numa, e 5 somem — a recarga completa compacta igual.
+    await fonteDb.query(`create table fonte.clientes_gpon as
+      select g as id, case when g <= 10 then g end as servico,
+             timestamp '2026-10-04' + (g || ' minutes')::interval as criado_em
+        from generate_series(1, 16) g`)
+    const ds = await publishSource(conn, 'clientes_gpon', {
+      syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['servico'],
+    })
+    const r = await as('admin').post(`/api/v1/quality/datasets/${ds.id}/reconcile`)
+    assert.equal(r.status, 202, JSON.stringify(r.body))
+    const run = await waitFor(async () => {
+      const h = await as('admin').get(`/api/v1/quality/datasets/${ds.id}/reconciliations`)
+      const x = h.body.runs?.[0]
+      return x && !['queued', 'running'].includes(x.status) ? x : null
+    }, 30_000)
+    assert.equal(run.status, 'diverged', JSON.stringify(run))
+    assert.deepEqual([run.sourceRows, run.lakeRows], [16, 11])
+    assert.equal(run.dupIdentity, 5, 'as 6 vazias viram 1: 5 a mais que identidades distintas')
+    assert.match(run.diagnosis, /está vazia em parte das linhas da fonte/)
+    assert.match(run.diagnosis, /explica as 5 linha/)
+    assert.doesNotMatch(run.diagnosis, /recarga completa traz/)
+  })
 })
 
 describe('MON-09 / QLD-10 prazo pela cadência', () => {

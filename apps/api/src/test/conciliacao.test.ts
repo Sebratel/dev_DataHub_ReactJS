@@ -154,6 +154,12 @@ describe('Defeitos silenciosos que a conciliação acusa', () => {
     assert.equal(run.status, 'diverged', 'os dias batem, mas 4 linhas nunca chegam')
     assert.equal(run.lostRows, 4)
     assert.deepEqual(run.diffDays, [])
+    // O diagnóstico diz a causa de verdade. Antes dizia "os dias ou a soma não
+    // batem" e mandava recarregar — e a recarga nunca traz essas linhas.
+    assert.match(run.diagnosis, /4 linha\(s\) da fonte têm criado_em vazio/)
+    assert.match(run.diagnosis, /recarregar não traz/)
+    assert.match(run.diagnosis, /Fora isso, total, dias e soma de controle batem/)
+    assert.doesNotMatch(run.diagnosis, /Mesmo total de linhas/)
   })
 
   it('cada divergência deixa um alerta registrado, mesmo sem canal cadastrado', async () => {
