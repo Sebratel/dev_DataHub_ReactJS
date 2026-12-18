@@ -319,8 +319,10 @@ Decisão D-QLD-3 do comitê (R4, 30/10/2026). Tela: **Operar › Saúde e qualid
   espera. Pausas antigas por fonte fora voltam sozinhas no boot e a cada 15 min.
   Ver `modules/sync/sourceOutage.ts`.
 - **Divergiu, e agora?** Abra a linha: o dia que não bate aponta a causa. Linha
-  a menos num dia com muitos registros de mesmo carimbo = empate na fronteira do
-  lote (QLD-01); linha a mais = registro apagado na fonte (QLD-06); "nunca
+  a menos num dia com muitos registros de mesmo carimbo era o empate na
+  fronteira do lote (QLD-01), corrigido em 12/2026: a carga lê o carimbo da
+  ponta inteiro no lote seguinte; linha a mais = registro apagado na fonte (QLD-06, ver a
+  varredura de exclusões abaixo); "nunca
   entram" = chave de criação vazia (QLD-07); "identidade não é única na fonte"
   = a identidade configurada junta linhas diferentes na compactação (QLD-04).
   Identidade **vazia** na fonte faz o mesmo (todas as vazias viram uma linha) e,
@@ -333,6 +335,16 @@ Decisão D-QLD-3 do comitê (R4, 30/10/2026). Tela: **Operar › Saúde e qualid
   guarda uma linha por identidade). Nesses casos o diagnóstico diz a causa e o
   que mudar na regra; só o que sobra de diferença recebe o diagnóstico de carga
   (linha a mais, a menos ou alterada).
+- **Varredura de exclusões** (12/2026, `modules/sync/deleteSweep.ts`): para o
+  registro apagado na fonte (QLD-06), cada conjunto pode ligar "Remover apagadas
+  na fonte" na regra de atualização, com o intervalo mínimo em horas (0 =
+  desligada). Na carga incremental, depois da compactação, ela lê da fonte só a
+  coluna da identidade (keyset, em lotes) e tira do lake as identidades que não
+  existem mais. Exige identidade de **uma** coluna, numérica ou de texto. Não
+  roda na carga completa, que já substitui o lake. **Trava:** remoção acima de
+  10% do lake (e de 1.000 linhas) é recusada, nada sai e um alerta avisa; uma
+  fonte que de repente devolve poucas chaves não apaga o lake. Quantas linhas
+  saíram fica em `sync_runs.deleted_rows`.
 - **Correção automática da madrugada** (26/11/2026, `modules/quality/autofix.ts`):
   às `DQ_AUTOFIX_HOUR` (1h), o sistema faz sozinho o "Corrigir" da tela, que é
   a recarga completa com a conferência na mesma carga. Corrige até 3 pequenos,
