@@ -329,12 +329,22 @@ Decisão D-QLD-3 do comitê (R4, 30/10/2026). Tela: **Operar › Saúde e qualid
   desde 12/2026, também é medida na conferência e somada em "identidade não é
   única". Corrija a regra do conjunto ou recarregue (master) e use "Conciliar
   agora" para confirmar.
-- **Recarregar ou mudar a regra?** O texto "Por que diverge" diz. Chave de
-  carga vazia e identidade repetida ou vazia **não se resolvem com recarga**:
-  a recarga segue as mesmas regras da carga (só avança sobre chave preenchida e
-  guarda uma linha por identidade). Nesses casos o diagnóstico diz a causa e o
-  que mudar na regra; só o que sobra de diferença recebe o diagnóstico de carga
-  (linha a mais, a menos ou alterada).
+- **Recarregar ou mudar a regra?** O texto "Por que diverge" diz. Desde
+  12/2026 a **recarga completa** (inclusive a 1ª carga de qualquer conjunto,
+  que também é completa) lê à parte, numa passada sem cursor, as linhas com a
+  chave de carga vazia e as traz de volta ao lake — a carga incremental do dia
+  a dia continua sem elas, pois o keyset só avança sobre chave preenchida.
+  Identidade repetida ou vazia **continua não se resolvendo com recarga**: a
+  compactação guarda uma linha por identidade de qualquer forma. Em ambos os
+  casos a tela de qualidade continua marcando o conjunto como divergente
+  mesmo depois da recarga trazer a linha de chave vazia: a conferência compara
+  por janela de data/sequência, e uma linha sem chave não tem onde entrar
+  nessa janela, nem na fonte nem no lake — é uma limitação de como a
+  conferência mede, não um sinal de que a linha ainda falta. Nesses casos o
+  diagnóstico diz a causa e o que mudar na regra para não depender da recarga
+  (uma chave sempre preenchida, ou uma identidade sempre preenchida e única);
+  só o que sobra de diferença recebe o diagnóstico de carga (linha a mais, a
+  menos ou alterada).
 - **Varredura de exclusões** (12/2026, `modules/sync/deleteSweep.ts`): para o
   registro apagado na fonte (QLD-06), cada conjunto pode ligar "Remover apagadas
   na fonte" na regra de atualização, com o intervalo mínimo em horas (0 =

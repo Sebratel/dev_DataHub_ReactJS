@@ -12,7 +12,7 @@ import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { as, db, shutdown, connectTestSource, fonteDb, publishSource, syncAndWait, waitFor } from './harness.js'
+import { as, db, shutdown, connectTestSource, fonteDb, publishSource, syncAndWait, waitFor, lakeCount } from './harness.js'
 
 let conn = ''
 // O nome do conjunto nasce no padrão (bronze_<fonte>_cadastro), não é o da tabela.
@@ -151,15 +151,31 @@ describe('Defeitos silenciosos que a conciliação acusa', () => {
       syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['id'],
     })
     const run = await reconcileAndWait(ds.id)
-    assert.equal(run.status, 'diverged', 'os dias batem, mas 4 linhas nunca chegam')
+    assert.equal(run.status, 'diverged', 'os dias batem, mas 4 linhas ficam fora da janela da conferência')
     assert.equal(run.lostRows, 4)
     assert.deepEqual(run.diffDays, [])
     // O diagnóstico diz a causa de verdade. Antes dizia "os dias ou a soma não
-    // batem" e mandava recarregar — e a recarga nunca traz essas linhas.
+    // batem" e mandava recarregar sem dizer que a recarga completa (como foi
+    // esta, a 1ª carga do conjunto) já lê essas linhas à parte — elas ficam no
+    // lake, só continuam fora da JANELA da conferência (que também as exclui
+    // na fonte, por não ter chave para situar no período).
     assert.match(run.diagnosis, /4 linha\(s\) da fonte têm criado_em vazio/)
-    assert.match(run.diagnosis, /recarregar não traz/)
+    assert.match(run.diagnosis, /recarga completa também lê essas linhas à parte/)
     assert.match(run.diagnosis, /Fora isso, total, dias e soma de controle batem/)
     assert.doesNotMatch(run.diagnosis, /Mesmo total de linhas/)
+  })
+
+  it('chave vazia: a recarga completa (1ª carga) traz as 4 linhas para o lake, mesmo ficando fora da janela da conferência', async () => {
+    await fonteDb.query(`create table fonte.sem_chave_lake as
+      select g as id, case when g <= 4 then null else timestamp '2026-10-02' + (g || ' minutes')::interval end as criado_em
+        from generate_series(1, 20) g`)
+    const ds = await publishSource(conn, 'sem_chave_lake', {
+      syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['id'],
+    })
+    // A 1ª carga de qualquer conjunto é recarga completa (sem watermark ainda),
+    // então já é o cenário que esta correção cobre.
+    await syncAndWait(ds.id)
+    assert.equal(await lakeCount(ds.slug), 20, 'as 4 linhas de chave vazia entraram junto com as 16 de chave preenchida')
   })
 
   it('cada divergência deixa um alerta registrado, mesmo sem canal cadastrado', async () => {
