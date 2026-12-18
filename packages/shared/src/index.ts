@@ -106,6 +106,9 @@ export interface DatasetSummary {
     // Rebobina o watermark N minutos a cada sync, para não perder edição que
     // chega com carimbo retroativo. A compactação absorve a releitura.
     watermarkLagMinutes: number
+    // O mesmo para chave NUMÉRICA: rebobina N valores (commit tardio de id).
+    // Só vale com identidade da linha. Opcional: API antiga não manda.
+    watermarkLagValues?: number
   }
   // Publicação no Databricks — presente APENAS para admins.
   databricks?: {

@@ -38,6 +38,26 @@ export function excedeTeto(lidasNaPassada: number, maxRows: number): boolean {
   return maxRows > 0 && lidasNaPassada > maxRows
 }
 
+// Folga em chave NUMÉRICA: rebobina o corte N valores (watermark_lag_values).
+//
+// É o par da folga em minutos para chave de data. No Postgres o id sai da
+// sequence quando a transação começa, e a linha só aparece no commit: uma carga
+// que roda nesse intervalo lê ids maiores, avança o watermark, e a linha de id
+// menor — que aparece depois — nunca mais é lida (assignment_incidents, 12/2026).
+//
+// Só rebobina com identidade da linha: a releitura traz de novo linhas que já
+// estão no lake, e é a compactação por identidade que as junta. Watermark que
+// não é número inteiro seguro passa intacto — rebobinar um texto, ou um número
+// que o double arredonda, apontaria o corte para lugar nenhum.
+export function laggedNumeric(mark: string, lagValues: number, temIdentidade: boolean): string {
+  if (!lagValues || lagValues < 0 || !temIdentidade) return mark
+  const s = String(mark).trim()
+  if (!/^-?\d+$/.test(s)) return mark
+  const v = Number(s)
+  if (!Number.isSafeInteger(v)) return mark
+  return String(v - lagValues)
+}
+
 // Data no formato que as FONTES entendem: 'AAAA-MM-DD HH:MM:SS.mmm' em hora
 // LOCAL, sem sufixo de fuso.
 //
@@ -628,14 +648,18 @@ async function runSync(datasetId: string): Promise<string> {
           ? timestampLocal(new Date(Date.now() - Number(ds.sync_since_days) * 86_400_000))
           : null
 
+      // A folga numérica relê linhas que já estão no lake: só a identidade
+      // (compactação) impede que entrem duas vezes. Sem ela, não rebobina.
+      const dedupeAtivo = ((ds.dedupe_keys as string[] | null) ?? []).filter(Boolean).length > 0
       // Folga de reconferência: rebobina o watermark N minutos. Sem ela, uma
       // edição que chega com carimbo ANTERIOR ao watermark (transação longa,
       // relógio da fonte atrasado) fica para trás do corte e some para sempre.
       // Só faz sentido em chave de data — em chave numérica, subtrair minutos
       // não significa nada, então passa direto.
       const lagged = (mark: string, isDate: boolean): string => {
+        if (!isDate) return laggedNumeric(mark, Number(ds.watermark_lag_values ?? 0), dedupeAtivo)
         const lag = Number(ds.watermark_lag_minutes ?? 0)
-        if (!lag || !isDate) return mark
+        if (!lag) return mark
         const t = new Date(mark)
         if (Number.isNaN(t.getTime())) return mark
         return timestampLocal(new Date(t.getTime() - lag * 60_000))

@@ -32,6 +32,8 @@ export interface PlanDataset {
   dedupeKeys: string[]
   watermark: string | null
   watermarkLagMinutes: number
+  /** Folga em chave numérica (valores), só com identidade — ver ingest.laggedNumeric. */
+  watermarkLagValues?: number
   syncSince: string | null
   syncSinceDays: number | null
   lastFullReloadAt: Date | null
@@ -212,6 +214,17 @@ export function planReconcile(d: PlanDataset, r: PlanRules, now: Date = new Date
   }
 
   if (!isDate) {
+    // A próxima carga relê os últimos N valores: o que está nessa faixa ainda
+    // pode chegar (commit tardio), então fica fora dos DOIS lados, como a folga
+    // em minutos faz na chave de data.
+    const lagV = Number(d.watermarkLagValues || 0)
+    if (upper != null && lagV > 0 && d.dedupeKeys.length && /^-?\d+$/.test(String(upper).trim())) {
+      const v = Number(String(upper).trim())
+      if (Number.isSafeInteger(v)) {
+        upper = String(v - lagV)
+        notes.push(`Os últimos ${lagV.toLocaleString('pt-BR')} valores da chave ficam de fora: é a folga que a próxima carga ainda relê.`)
+      }
+    }
     notes.push('Chave incremental numérica: compara o total até o último valor carregado, sem separar por dia.')
     return {
       ok: true, band, method: 'total', keyField, sumField,

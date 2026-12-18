@@ -119,6 +119,56 @@ describe('QLD-03 folga de reconferência sem identidade', () => {
   })
 })
 
+describe('Folga em chave numérica (commit tardio)', () => {
+  // A linha de id 7 "saiu da sequence" antes da carga, mas só aparece depois
+  // dela (commit tardio): o watermark já está em 10.
+  const cenario = async (tabela: string, sync: Record<string, unknown>) => {
+    await fonteDb.query(`create table fonte.${tabela} as
+      select g as id, 'v' || g as valor from generate_series(1, 10) g where g <> 7`)
+    const ds = await publishSource(conn, tabela, { syncMode: 'incremental', incrementalKey: 'id', ...sync })
+    await syncAndWait(ds.id)
+    await fonteDb.query(`insert into fonte.${tabela} values (7, 'v7'), (11, 'v11')`)
+    await syncAndWait(ds.id)
+    return ds
+  }
+
+  it('sem folga, a linha que aparece atrás do watermark se perde (o defeito)', async () => {
+    const ds = await cenario('incid_sem_folga', { dedupeKeys: ['id'] })
+    assert.equal(await lakeCount(ds.slug), 10, 'o 7 ficou para trás do corte')
+  })
+
+  it('com folga de N valores, a próxima carga relê e traz a linha, sem duplicar', async () => {
+    const ds = await cenario('incid_com_folga', { dedupeKeys: ['id'], watermarkLagValues: 5 })
+    const ids = (await lakeRows(ds.slug)).map((r: any) => Number(r.id)).sort((a, b) => a - b)
+    assert.deepEqual(ids, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    // Uma terceira carga relê a janela de novo: a compactação junta, não soma.
+    await syncAndWait(ds.id)
+    assert.equal(await lakeCount(ds.slug), 11)
+  })
+
+  it('folga numérica sem identidade é recusada (a releitura duplicaria)', async () => {
+    await fonteDb.query(`create table fonte.incid_sem_ident as select g as id from generate_series(1, 3) g`)
+    const p = await as('admin').post('/api/v1/datasets', { connectionId: conn, schema: 'fonte', table: 'incid_sem_ident' })
+    const r = await as('master').patch(`/api/v1/datasets/${p.body.id}/sync-config`, {
+      syncMode: 'incremental', incrementalKey: 'id', watermarkLagValues: 5,
+    })
+    assert.equal(r.status, 400, JSON.stringify(r.body))
+    assert.match(r.body.error, /identidade da linha/)
+  })
+
+  it('quem salva sem mandar o campo (padronização, autotune) não zera a folga', async () => {
+    await fonteDb.query(`create table fonte.incid_mantem as select g as id from generate_series(1, 3) g`)
+    const ds = await publishSource(conn, 'incid_mantem', { syncMode: 'incremental', incrementalKey: 'id', dedupeKeys: ['id'], watermarkLagValues: 50 })
+    const r = await as('master').patch(`/api/v1/datasets/${ds.id}/sync-config`, {
+      syncMode: 'incremental', incrementalKey: 'id', dedupeKeys: ['id'], syncCadence: 'hourly',
+    })
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    const d = await as('admin').get(`/api/v1/datasets/${ds.slug}`)
+    const sync = (d.body.dataset ?? d.body).sync
+    assert.equal(sync.watermarkLagValues, 50, JSON.stringify(sync))
+  })
+})
+
 describe('QLD-06 exclusão na fonte', () => {
   it('QLD-06 registro apagado na fonte some do lake', {
     todo: 'QLD-06: o incremental só lê o novo/editado; o apagado continua no lake e infla contagens.',

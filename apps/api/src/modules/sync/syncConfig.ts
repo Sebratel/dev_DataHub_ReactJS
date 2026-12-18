@@ -23,6 +23,9 @@ export interface SyncConfigInput {
   syncSinceDays?: number | string | null
   dedupeKeys?: unknown
   watermarkLagMinutes?: number | string | null
+  /** Folga em chave numérica, em valores. Ausente (undefined) = mantém a atual:
+   *  quem chama sem conhecer o campo (padronização, autotune) não o zera. */
+  watermarkLagValues?: number | string | null
 }
 
 export interface SyncConfigResult {
@@ -31,7 +34,7 @@ export interface SyncConfigResult {
   applied: {
     syncMode: string; incrementalKey: string | null; incrementalKey2: string | null
     syncCadence: string | null; scheduleId: string | null; since: string | null; sinceDays: number | null
-    dedupe: string[]; lag: number
+    dedupe: string[]; lag: number; lagValues: number | null
   }
   /** true quando a mudança invalidou o progresso e a próxima carga recomeça. */
   watermarkReset: boolean
@@ -107,10 +110,24 @@ export async function applySyncConfig(datasetId: string, input: SyncConfigInput)
   }
 
   const current = (await db.query(
-    `select sync_mode, sync_since, sync_since_days, incremental_key, incremental_key_2, schedule_id
+    `select sync_mode, sync_since, sync_since_days, incremental_key, incremental_key_2, schedule_id, watermark_lag_values
        from datasets where id = $1`, [datasetId],
   )).rows[0]
   if (!current) throw new Error('Conjunto de dados não encontrado.')
+  // Folga numérica: undefined mantém a gravada; fora do incremental, zera.
+  const lagValuesIn = input.watermarkLagValues
+  // Sem identidade a folga numérica não vale (o ingest não rebobina): quem
+  // não mandou o campo e tirou a identidade tem a folga zerada, não recusada.
+  const lagValues: number | null = !incremental ? 0
+    : lagValuesIn === undefined ? (dedupe.length ? null : 0)
+      : lagValuesIn == null || String(lagValuesIn).trim() === '' ? 0 : Number(lagValuesIn)
+  if (lagValues != null && (!Number.isInteger(lagValues) || lagValues < 0 || lagValues > 1_000_000)) {
+    throw new Error('A folga em chave numérica deve ser um número inteiro de 0 a 1.000.000 valores.')
+  }
+  if (lagValues != null && lagValues > 0 && !dedupe.length) {
+    throw new Error('A folga em chave numérica relê linhas que já estão no lake: defina a identidade da linha ' +
+      'primeiro, senão elas entram duas vezes.')
+  }
   // Zera o watermark (força recarga do zero) quando o MODO muda OU quando o piso
   // muda — em ambos os casos, o que o dataset contém foi redefinido. Mudar só a
   // cadência preserva o progresso incremental.
@@ -152,6 +169,7 @@ export async function applySyncConfig(datasetId: string, input: SyncConfigInput)
                           when $5 is null then schedule_id else null end,
        sync_since = $6, sync_since_days = $7,
        dedupe_keys = $8, watermark_lag_minutes = $9,
+       watermark_lag_values = coalesce($13::int, watermark_lag_values),
        -- Salvar a configuração é ação humana: retoma um conjunto pausado por
        -- falhas seguidas, porque quem mexeu na regra espera que ela seja tentada.
        sync_failures = 0, sync_paused_reason = null,
@@ -160,14 +178,14 @@ export async function applySyncConfig(datasetId: string, input: SyncConfigInput)
        updated_at = now()
      where id = $1 returning slug`,
     [datasetId, syncMode, key1 || null, key2 || null,
-     syncCadence ?? null, since, sinceDays, dedupe, lag, reset1, reset2, scheduleId],
+     syncCadence ?? null, since, sinceDays, dedupe, lag, reset1, reset2, scheduleId, lagValues],
   )).rows[0]
 
   return {
     slug: String(row.slug),
     applied: {
       syncMode, incrementalKey: key1 || null, incrementalKey2: key2 || null,
-      syncCadence: scheduleId ? 'schedule' : syncCadence ?? null, scheduleId, since, sinceDays, dedupe, lag,
+      syncCadence: scheduleId ? 'schedule' : syncCadence ?? null, scheduleId, since, sinceDays, dedupe, lag, lagValues,
     },
     watermarkReset: reset1 || reset2,
     detachedFromSchedule: syncCadence != null && current.schedule_id != null,
