@@ -10,6 +10,7 @@
 // Lança Error com a mensagem pronta para o usuário; quem chama devolve 400.
 // ─────────────────────────────────────────────────────────────────────────
 import { db } from '../../db/pool.js'
+import { sweepIneligible } from './deleteSweep.js'
 
 export interface SyncConfigInput {
   syncMode: 'live' | 'snapshot' | 'incremental'
@@ -26,6 +27,9 @@ export interface SyncConfigInput {
   /** Folga em chave numérica, em valores. Ausente (undefined) = mantém a atual:
    *  quem chama sem conhecer o campo (padronização, autotune) não o zera. */
   watermarkLagValues?: number | string | null
+  /** Varredura de exclusões: a cada quantas horas, no máximo (0 = desligada).
+   *  Ausente (undefined) = mantém a atual, para quem chama sem conhecer o campo. */
+  deleteSweepHours?: number | string | null
 }
 
 export interface SyncConfigResult {
@@ -34,7 +38,7 @@ export interface SyncConfigResult {
   applied: {
     syncMode: string; incrementalKey: string | null; incrementalKey2: string | null
     syncCadence: string | null; scheduleId: string | null; since: string | null; sinceDays: number | null
-    dedupe: string[]; lag: number; lagValues: number | null
+    dedupe: string[]; lag: number; lagValues: number | null; deleteSweepHours: number | null
   }
   /** true quando a mudança invalidou o progresso e a próxima carga recomeça. */
   watermarkReset: boolean
@@ -70,9 +74,10 @@ export async function applySyncConfig(datasetId: string, input: SyncConfigInput)
   }
 
   const incremental = syncMode === 'incremental'
-  const known = new Set((await db.query(
-    `select key from dataset_fields where dataset_id = $1`, [datasetId],
-  )).rows.map((r) => String(r.key)))
+  const fieldRows = (await db.query(
+    `select key, type from dataset_fields where dataset_id = $1`, [datasetId],
+  )).rows.map((r) => ({ key: String(r.key), type: String(r.type) }))
+  const known = new Set(fieldRows.map((r) => r.key))
 
   // Fora do incremental, tudo que é incremental zera — não fica configuração
   // órfã descrevendo um comportamento que o modo atual não executa.
@@ -108,6 +113,19 @@ export async function applySyncConfig(datasetId: string, input: SyncConfigInput)
   if (!Number.isInteger(lag) || lag < 0 || lag > 10080) {
     throw new Error('A folga de reconferência deve ser de 0 a 10080 minutos (7 dias).')
   }
+
+  // Varredura de exclusões: undefined mantém a gravada, mas só enquanto a regra
+  // continuar cabendo nela — trocar a identidade por duas colunas, ou sair do
+  // incremental, desliga em vez de recusar quem nem mandou o campo.
+  const sweepIn = input.deleteSweepHours
+  const sweepPedida = sweepIn === undefined ? null
+    : sweepIn == null || String(sweepIn).trim() === '' ? 0 : Number(sweepIn)
+  if (sweepPedida != null && (!Number.isInteger(sweepPedida) || sweepPedida < 0 || sweepPedida > 720)) {
+    throw new Error('A varredura de exclusões deve ser um número inteiro de horas, de 0 (desligada) a 720.')
+  }
+  const sweepMotivo = sweepIneligible(syncMode, dedupe, fieldRows)
+  if (sweepPedida && sweepMotivo) throw new Error(sweepMotivo)
+  const deleteSweepHours: number | null = sweepMotivo ? 0 : sweepPedida
 
   const current = (await db.query(
     `select sync_mode, sync_since, sync_since_days, incremental_key, incremental_key_2, schedule_id, watermark_lag_values
@@ -170,6 +188,7 @@ export async function applySyncConfig(datasetId: string, input: SyncConfigInput)
        sync_since = $6, sync_since_days = $7,
        dedupe_keys = $8, watermark_lag_minutes = $9,
        watermark_lag_values = coalesce($13::int, watermark_lag_values),
+       delete_sweep_hours = coalesce($14::int, delete_sweep_hours),
        -- Salvar a configuração é ação humana: retoma um conjunto pausado por
        -- falhas seguidas, porque quem mexeu na regra espera que ela seja tentada.
        sync_failures = 0, sync_paused_reason = null,
@@ -178,14 +197,14 @@ export async function applySyncConfig(datasetId: string, input: SyncConfigInput)
        updated_at = now()
      where id = $1 returning slug`,
     [datasetId, syncMode, key1 || null, key2 || null,
-     syncCadence ?? null, since, sinceDays, dedupe, lag, reset1, reset2, scheduleId, lagValues],
+     syncCadence ?? null, since, sinceDays, dedupe, lag, reset1, reset2, scheduleId, lagValues, deleteSweepHours],
   )).rows[0]
 
   return {
     slug: String(row.slug),
     applied: {
       syncMode, incrementalKey: key1 || null, incrementalKey2: key2 || null,
-      syncCadence: scheduleId ? 'schedule' : syncCadence ?? null, scheduleId, since, sinceDays, dedupe, lag, lagValues,
+      syncCadence: scheduleId ? 'schedule' : syncCadence ?? null, scheduleId, since, sinceDays, dedupe, lag, lagValues, deleteSweepHours,
     },
     watermarkReset: reset1 || reset2,
     detachedFromSchedule: syncCadence != null && current.schedule_id != null,

@@ -53,6 +53,7 @@ export default function SyncPanel({ dataset, onSynced }: { dataset: DatasetDetai
   const [dedupe, setDedupe] = useState<string[]>(dataset.sync?.dedupeKeys ?? [])
   const [lag, setLag] = useState((dataset.sync?.watermarkLagMinutes ?? 0).toString())
   const [lagValues, setLagValues] = useState((dataset.sync?.watermarkLagValues ?? 0).toString())
+  const [sweep, setSweep] = useState((dataset.sync?.deleteSweepHours ?? 0).toString())
   const [dialogAberto, setDialogAberto] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -89,8 +90,9 @@ export default function SyncPanel({ dataset, onSynced }: { dataset: DatasetDetai
     dedupe: dataset.sync?.dedupeKeys ?? [],
     lag: (dataset.sync?.watermarkLagMinutes ?? 0).toString(),
     lagValues: (dataset.sync?.watermarkLagValues ?? 0).toString(),
+    sweep: (dataset.sync?.deleteSweepHours ?? 0).toString(),
   })
-  const atual = JSON.stringify({ mode, incKey, incKey2, freq, since, sinceDays, dedupe, lag, lagValues })
+  const atual = JSON.stringify({ mode, incKey, incKey2, freq, since, sinceDays, dedupe, lag, lagValues, sweep })
   const alterado = gravado !== atual
   const freqGravada = frequencyOf(dataset.sync)
 
@@ -120,6 +122,8 @@ export default function SyncPanel({ dataset, onSynced }: { dataset: DatasetDetai
           watermarkLagMinutes: Number(lag) || 0,
           // Só existe com chave numérica e identidade; fora disso vai zerada.
           watermarkLagValues: temChaveNumerica && dedupe.length ? Number(lagValues) || 0 : 0,
+          // Só vale com identidade de uma coluna; fora disso vai desligada.
+          deleteSweepHours: dedupe.length === 1 ? Number(sweep) || 0 : 0,
         }),
       })
       // `onSynced` recarrega o conjunto, então `alterado` volta a ser falso e o
@@ -387,6 +391,26 @@ export default function SyncPanel({ dataset, onSynced }: { dataset: DatasetDetai
                 </div>
               </label>
             )}
+            <label className="text-sm">
+              <span className="mb-1 block text-xs text-zinc-500">
+                Remover apagadas na fonte <span className="text-zinc-400">(0 = não)</span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={0}
+                  max={720}
+                  value={sweep}
+                  disabled={dedupe.length !== 1}
+                  onChange={(e) => setSweep(e.target.value)}
+                  title={dedupe.length === 1
+                    ? 'De quantas em quantas horas, no máximo, a carga confere as chaves da fonte e tira do lake o que foi apagado lá. Lê só a coluna da identidade.'
+                    : 'Precisa de uma identidade de UMA coluna (normalmente o id).'}
+                  className={`${ctrl} w-24 disabled:cursor-not-allowed disabled:opacity-50`}
+                />
+                <span className="text-xs text-zinc-500">h</span>
+              </div>
+            </label>
           </div>
           <p className="mt-2.5 max-w-3xl text-xs text-zinc-500">
             {dedupe.length ? (

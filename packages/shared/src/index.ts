@@ -109,6 +109,10 @@ export interface DatasetSummary {
     // O mesmo para chave NUMÉRICA: rebobina N valores (commit tardio de id).
     // Só vale com identidade da linha. Opcional: API antiga não manda.
     watermarkLagValues?: number
+    // Varredura de exclusões (QLD-06): tira do lake o que foi apagado na
+    // fonte, no máximo a cada N horas. 0 = desligada. Opcional: API antiga.
+    deleteSweepHours?: number
+    lastDeleteSweepAt?: string | null
   }
   // Publicação no Databricks — presente APENAS para admins.
   databricks?: {

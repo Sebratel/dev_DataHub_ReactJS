@@ -24,6 +24,7 @@ import { recencyExpression, type RecencyKey } from './recency.js'
 import { publicarDataset } from '../databricks/publish.js'
 import { notifyDataset } from '../alerts/notify.js'
 import { errorText, onSourceFailure, onSourceSuccess } from './sourceOutage.js'
+import { sweepDue, sweepDeleted, sweepIneligible } from './deleteSweep.js'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -911,6 +912,41 @@ async function runSync(datasetId: string): Promise<string> {
       }
     }
 
+    // Varredura de exclusões (QLD-06): só na carga incremental que NÃO releu a
+    // fonte inteira — a completa já substituiu o lake. Depois da compactação,
+    // para comparar com o lake já sem repetidas.
+    let deletedRows: number | null = null
+    const dedupeKeysSweep = ((ds.dedupe_keys as string[] | null) ?? []).filter(Boolean)
+    if (mode === 'incremental' && !replaceParts && listParquet(dir).length
+      && sweepDue(Number(ds.delete_sweep_hours ?? 0), ds.last_delete_sweep_at ? new Date(ds.last_delete_sweep_at) : null)
+      && !sweepIneligible(mode, dedupeKeysSweep, fields as { key: string; type: string }[])) {
+      const f = (fields as { key: string; type: string; source_column: string }[]).find((x) => x.key === dedupeKeysSweep[0])!
+      const kc = q(f.source_column)
+      const ph = def.kind === 'mysql' ? '?' : '$1'
+      const t0 = Date.now()
+      const r = await sweepDeleted({
+        runId: String(run.id), dir, key: f.key, type: f.type as 'number' | 'text',
+        batchSize, pauseMs: batchPauseMs, checkCancel,
+        readKeys: async (after) => (await querySource(String(ds.connection_id),
+          `select ${kc} as k from ${from} where ${kc} is not null${after != null ? ` and ${kc} > ${ph}` : ''} ` +
+          `order by ${kc} limit ${batchSize}`, after != null ? [after] : [])).rows.map((x) => x.k),
+      })
+      deletedRows = r.removed
+      await db.query(`update datasets set last_delete_sweep_at = now() where id = $1`, [datasetId])
+      if (r.final) await uploadToGcs(r.final, String(ds.tenant_slug), String(ds.slug))
+      console.log(`[sync] ${ds.slug}: varredura de exclusões — ${r.sourceKeys} chave(s) na fonte, ` +
+        `${r.removed} linha(s) removida(s) do lake em ${Date.now() - t0} ms.`)
+      if (r.refused) {
+        console.warn(`[sync] ${ds.slug}: varredura de exclusões recusada — ${r.refused}`)
+        void notifyDataset(datasetId, {
+          key: `sweep:refused:${datasetId}`,
+          kind: 'sweep-refused',
+          title: `Varredura de exclusões recusada: ${ds.name}`,
+          lines: [`Conjunto ${ds.slug}.`, r.refused],
+        })
+      }
+    }
+
     // Contagem oficial vem do lake (fonte não é retocada).
     const count = listParquet(dir).length
       ? Number((await duckQuery(`select count(*) as n from read_parquet('${parquetGlob(dir)}')`)).rows[0]?.n ?? 0)
@@ -938,8 +974,8 @@ async function runSync(datasetId: string): Promise<string> {
       .catch((e) => console.warn(`[sync] aviso de fonte de volta falhou: ${(e as Error).message}`))
     await db.query(
       `update sync_runs set status = 'done', rows = $2, bytes = $3, finished_at = now(),
-                           compacted = $4, compact_ms = $5, parts = $6 where id = $1`,
-      [run.id, total, dirBytes(dir), compacted, compactMs, listParquet(dir).length],
+                           compacted = $4, compact_ms = $5, parts = $6, deleted_rows = $7 where id = $1`,
+      [run.id, total, dirBytes(dir), compacted, compactMs, listParquet(dir).length, deletedRows],
     )
     console.log(`[sync] ${ds.slug}: ${mode}, ${total} linha(s) novas, total no lake ${count}.`)
     // Publicação no Databricks: DEPOIS de a sincronização estar fechada no
