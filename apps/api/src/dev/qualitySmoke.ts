@@ -269,7 +269,8 @@ console.log('\n── diagnóstico da divergência ──')
   const soVazia = d({ lostRows: 147_963, lostKeys: 'created_at', otherwiseMatch: true })
   check('chave vazia com o resto batendo: diz a causa, não "os dias ou a soma não batem"',
     /147\.963 linha\(s\) da fonte têm created_at vazio/.test(soVazia) && !/Mesmo total/.test(soVazia), soVazia)
-  check('chave vazia: avisa que a recarga não traz', /recarregar não traz/.test(soVazia) && !/recarga completa corrige/.test(soVazia))
+  check('chave vazia: avisa que a recarga completa traz, mas a janela da conferência não conta',
+    /recarga completa também lê essas linhas à parte/.test(soVazia) && !/recarga completa corrige/.test(soVazia))
   check('chave vazia: diz que o resto bate', /Fora isso, total, dias e soma de controle batem/.test(soVazia))
   const identVazia = d({ lakeRows: 538, sourceRows: 1000, emptyIdentityLoss: 462, identityBy: 'contracted_service_id' })
   check('identidade vazia explica tudo o que falta: não manda recarregar',

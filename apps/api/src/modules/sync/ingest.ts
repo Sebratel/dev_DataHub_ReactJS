@@ -770,6 +770,39 @@ async function runSync(datasetId: string): Promise<string> {
       if (ds.incremental_key_2) {
         newWatermark2 = await keysetPass(String(ds.incremental_key_2), normalizaWatermark(newWatermark2))
       }
+
+      // Linha de chave vazia (criado_em E modified nulos, por exemplo): as duas
+      // passadas acima excluem "is not null" de propósito (keyset não avança
+      // sobre nulo), então o incremental NUNCA traz essa linha — nem na carga
+      // normal, nem numa recarga comum. Isso é correto fora da recarga completa
+      // (senão a linha reapareceria em todo lote, pois nulo não passa de cursor
+      // nenhum). Mas numa recarga completa (replaceParts) o lake é todo
+      // reescrito, então é o único momento seguro para também ler, uma vez só
+      // e por paginação OFFSET (não há cursor para ordenar), as linhas cuja(s)
+      // chave(s) estão vazias — sem isso elas ficam de fora do lake para
+      // sempre, mesmo depois de qualquer recarga.
+      if (replaceParts) {
+        const key2Col = ds.incremental_key_2
+          ? fields.find((f) => f.key === ds.incremental_key_2)?.source_column ?? ds.incremental_key_2
+          : null
+        const key1Col = fields.find((f) => f.key === ds.incremental_key)?.source_column ?? ds.incremental_key
+        const whereVazia = key2Col
+          ? `where ${q(String(key1Col))} is null and ${q(String(key2Col))} is null`
+          : `where ${q(String(key1Col))} is null`
+        let lidasChaveVazia = 0
+        for (let offset = 0; ; offset += batchSize) {
+          const sql = `select ${cols} from ${from} ${whereVazia} limit ${batchSize} offset ${offset}`
+          const { rows } = await querySource(String(ds.connection_id), sql)
+          for (const row of rows) await write(jsonLine(coerce(row)))
+          total += rows.length
+          lidasChaveVazia += rows.length
+          guardRunaway(lidasChaveVazia, 'chave vazia (recarga completa)')
+          checkCancel()
+          await reportProgress(run.id, total)
+          if (rows.length < batchSize) break
+          await sleep(batchPauseMs)
+        }
+      }
     } else {
       // Snapshot paginado. OFFSET SEM ORDER BY pode reler/pular linhas e, com
       // escritas concorrentes, NUNCA convergir — foi o que inflou para 77M e

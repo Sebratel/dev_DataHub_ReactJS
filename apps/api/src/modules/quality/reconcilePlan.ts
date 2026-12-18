@@ -437,13 +437,15 @@ export interface DiagnosisInput {
 const n = (v: number) => v.toLocaleString('pt-BR')
 
 /**
- * Causas que a recarga completa NÃO conserta, porque a recarga segue as mesmas
- * regras da carga: a passada keyset só avança sobre chave preenchida, e a
- * compactação guarda uma linha por identidade. Antes desta função o
- * diagnóstico olhava só o sinal da diferença e mandava "recarregar" também
- * nesses casos — e com total, dias e soma iguais dizia que "os dias ou a soma
- * não batem", o que não era verdade. Quem lia tentava a recarga, que nunca
- * resolvia. Devolve as frases e quantas linhas a menos no lake elas explicam.
+ * Causas de configuração da fonte — nem todas ficam resolvidas pela recarga
+ * completa. A chave de carga vazia É trazida pela recarga completa (ela lê
+ * essas linhas à parte, numa passada só sem cursor); a identidade vazia ou
+ * repetida NÃO é, porque a compactação continua colapsando pela mesma
+ * identidade mesmo depois de reler a fonte inteira. Antes desta função o
+ * diagnóstico olhava só o sinal da diferença e mandava "recarregar" sem
+ * diferenciar os dois casos — e com total, dias e soma iguais dizia que "os
+ * dias ou a soma não batem", o que não era verdade. Devolve as frases e
+ * quantas linhas a menos no lake elas explicam.
  */
 function causasDeConfiguracao(d: DiagnosisInput): { frases: string[]; explicaFaltando: number } {
   const frases: string[] = []
@@ -452,10 +454,11 @@ function causasDeConfiguracao(d: DiagnosisInput): { frases: string[]; explicaFal
   const dup = d.dupIdentity ?? 0
   const vazia = d.emptyIdentityLoss ?? 0
   if (lost > 0) {
-    frases.push(`${n(lost)} linha(s) da fonte têm ${d.lostKeys ?? 'a chave de carga'} vazio(s) e nunca entram no lake: ` +
-      'a carga só avança sobre chave preenchida, e a recarga completa segue a mesma regra — recarregar não traz essas linhas. ' +
-      'Para resolver, a carga precisa de uma chave sempre preenchida (por exemplo, o id como 1ª chave e a data de ' +
-      'alteração como 2ª), em Padronizar atualização.')
+    explicaFaltando += lost
+    frases.push(`${n(lost)} linha(s) da fonte têm ${d.lostKeys ?? 'a chave de carga'} vazio(s) e nunca entram na carga ` +
+      'incremental: a passada avança só sobre chave preenchida. A recarga completa também lê essas linhas à parte e ' +
+      'as traz de volta ao lake. Para não depender da recarga, prefira uma chave sempre preenchida (por exemplo, o id ' +
+      'como 1ª chave e a data de alteração como 2ª), em Padronizar atualização.')
   }
   if (vazia > 0) {
     explicaFaltando += vazia
