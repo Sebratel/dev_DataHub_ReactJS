@@ -655,6 +655,7 @@ treinada conduz e o master só aprova o clique de aplicar.
 | **Agendamento** | política nomeada (janela + dias + intervalo) aplicável a vários conjuntos |
 | **Folga de reconferência** | minutos que o watermark rebobina, para pegar carimbo atrasado |
 | **Folga da chave numérica** | valores (ids) que o watermark rebobina, para pegar a linha de commit tardio |
+| **Remover apagadas na fonte** | de quantas em quantas horas a carga confere as chaves da fonte e tira do lake o que foi apagado lá |
 | **Piso / cutoff** | a partir de que ponto a primeira carga começa |
 
 ---
