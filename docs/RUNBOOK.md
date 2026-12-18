@@ -323,8 +323,16 @@ Decisão D-QLD-3 do comitê (R4, 30/10/2026). Tela: **Operar › Saúde e qualid
   lote (QLD-01); linha a mais = registro apagado na fonte (QLD-06); "nunca
   entram" = chave de criação vazia (QLD-07); "identidade não é única na fonte"
   = a identidade configurada junta linhas diferentes na compactação (QLD-04).
-  Corrija a regra do conjunto ou recarregue (master) e use "Conciliar agora"
-  para confirmar.
+  Identidade **vazia** na fonte faz o mesmo (todas as vazias viram uma linha) e,
+  desde 12/2026, também é medida na conferência e somada em "identidade não é
+  única". Corrija a regra do conjunto ou recarregue (master) e use "Conciliar
+  agora" para confirmar.
+- **Recarregar ou mudar a regra?** O texto "Por que diverge" diz. Chave de
+  carga vazia e identidade repetida ou vazia **não se resolvem com recarga**:
+  a recarga segue as mesmas regras da carga (só avança sobre chave preenchida e
+  guarda uma linha por identidade). Nesses casos o diagnóstico diz a causa e o
+  que mudar na regra; só o que sobra de diferença recebe o diagnóstico de carga
+  (linha a mais, a menos ou alterada).
 - **Correção automática da madrugada** (26/11/2026, `modules/quality/autofix.ts`):
   às `DQ_AUTOFIX_HOUR` (1h), o sistema faz sozinho o "Corrigir" da tela, que é
   a recarga completa com a conferência na mesma carga. Corrige até 3 pequenos,
