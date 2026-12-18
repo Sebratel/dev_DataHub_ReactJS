@@ -670,32 +670,58 @@ async function runSync(datasetId: string): Promise<string> {
             : `where ${q(keyCol)} is not null`
           const sql = `select ${cols} from ${from} ${where} order by ${q(keyCol)} limit ${batchSize}`
           const { rows } = await querySource(String(ds.connection_id), sql, cursor ? [cursor.val] : [])
-          for (const row of rows) await write(jsonLine(coerce(row)))
-          total += rows.length
-          lidasNestaPassada += rows.length
-          if (rows.length) {
-            const v = rows[rows.length - 1][exposedKey]
-            // Os drivers entregam data como TEXTO (MySQL por `dateStrings`,
-            // Postgres pelo override de tipos em pools.ts), então o caminho
-            // normal é `String(v)`. O ramo do Date fica como rede de segurança
-            // para qualquer driver futuro — e formata em hora LOCAL, nunca com
-            // `toISOString()`: em UTC o watermark voltaria a ficar 3h à frente
-            // da coluna e o corte pularia linhas em silêncio.
-            const s = v instanceof Date ? timestampLocal(v) : String(v)
-            // Trava anti-loop: um lote CHEIO cujo cursor NÃO avançou significa
-            // que a chave não está progredindo (valor repetido/não extraído) e a
-            // carga releria as MESMAS linhas para sempre (foi o que bateu 86,7M
-            // e encheu o disco). Aborta com erro claro em vez de fugir.
-            if (rows.length === batchSize && s === last) {
-              throw new Error(
-                `Sincronização incremental não convergiu: a chave "${exposedKey}" não avançou entre lotes ` +
-                `(valor "${s}" repetido em um lote cheio). A chave precisa ser CRESCENTE e única o ` +
-                `suficiente — verifique o campo escolhido ou use uma chave única (ex.: id).`,
-              )
+          // Os drivers entregam data como TEXTO (MySQL por `dateStrings`,
+          // Postgres pelo override de tipos em pools.ts), então o caminho
+          // normal é `String(v)`. O ramo do Date fica como rede de segurança
+          // para qualquer driver futuro — e formata em hora LOCAL, nunca com
+          // `toISOString()`: em UTC o watermark voltaria a ficar 3h à frente
+          // da coluna e o corte pularia linhas em silêncio.
+          const texto = (v: unknown) => (v instanceof Date ? timestampLocal(v) : String(v))
+          // Empate na fronteira do lote (QLD-01). Um lote CHEIO que termina no
+          // meio de um valor repetido da chave (vários registros com o mesmo
+          // carimbo, comum em carga em massa) não pode virar "> esse valor": as
+          // linhas restantes daquele carimbo seriam puladas, sem erro. Então:
+          //   • o lote é gravado SEM o valor da ponta, e o próximo pede ">="
+          //     esse valor — ele vem inteiro no lote seguinte;
+          //   • se o lote inteiro é um valor só (mais empates que o tamanho do
+          //     lote), as linhas dele vêm numa consulta própria ("= valor"), e
+          //     o próximo lote pede "> valor".
+          // Nos dois casos o cursor avança a cada volta, então a carga converge.
+          let escrever = rows
+          const anterior = cursor
+          if (rows.length === batchSize) {
+            const ponta = texto(rows[rows.length - 1][exposedKey])
+            let corte = rows.length
+            while (corte > 0 && texto(rows[corte - 1][exposedKey]) === ponta) corte--
+            if (corte > 0) {
+              escrever = rows.slice(0, corte)
+              last = texto(rows[corte - 1][exposedKey])
+              cursor = { op: '>=', val: ponta }
+            } else {
+              const { rows: empate } = await querySource(String(ds.connection_id),
+                `select ${cols} from ${from} where ${q(keyCol)} = ${ph}`, [ponta])
+              escrever = empate
+              last = ponta
+              cursor = { op: '>', val: ponta }
             }
-            last = s
-            cursor = { op: '>', val: s }
+          } else if (rows.length) {
+            last = texto(rows[rows.length - 1][exposedKey])
+            cursor = { op: '>', val: last }
           }
+          // Trava anti-loop: um lote CHEIO cujo cursor NÃO avançou significa
+          // que a chave não está progredindo (valor não extraído, por exemplo)
+          // e a carga releria as MESMAS linhas para sempre (foi o que bateu
+          // 86,7M e encheu o disco). Aborta com erro claro em vez de fugir.
+          if (rows.length === batchSize && anterior && cursor && anterior.op === cursor.op && anterior.val === cursor.val) {
+            throw new Error(
+              `Sincronização incremental não convergiu: a chave "${exposedKey}" não avançou entre lotes ` +
+              `(valor "${cursor.val}" repetido em um lote cheio). Verifique o campo escolhido ou use uma ` +
+              'chave única (ex.: id).',
+            )
+          }
+          for (const row of escrever) await write(jsonLine(coerce(row)))
+          total += escrever.length
+          lidasNestaPassada += escrever.length
           guardRunaway(lidasNestaPassada, exposedKey)
           checkCancel()
           await reportProgress(run.id, total) // progresso ao vivo na tela

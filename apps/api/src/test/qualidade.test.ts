@@ -48,9 +48,7 @@ describe('T-QLD-01 reconciliar contagem', () => {
 })
 
 describe('QLD-01 keyset com chave repetida na fronteira do lote', () => {
-  it('QLD-01 incremental: 30 linhas com o MESMO carimbo cruzando o lote de 50 não se perdem', {
-    todo: 'QLD-01: o keyset ("chave > último valor") pula as linhas restantes do carimbo repetido — 120 viram 100, sem erro.',
-  }, async () => {
+  it('QLD-01 incremental: 30 linhas com o MESMO carimbo cruzando o lote de 50 não se perdem', async () => {
     // Linhas 41..70 com o mesmo criado_em: o lote 1 (50 linhas) termina no
     // meio delas, o watermark vira esse carimbo, e o lote 2 pede "> carimbo".
     await fonteDb.query(`create table fonte.faturas as
@@ -62,6 +60,24 @@ describe('QLD-01 keyset com chave repetida na fronteira do lote', () => {
     const ds = await publishSource(conn, 'faturas', { syncMode: 'incremental', incrementalKey: 'criado_em' })
     await syncAndWait(ds.id)
     assert.equal(await lakeCount(ds.slug), 120, 'linhas perdidas na fronteira do lote')
+  })
+
+  it('QLD-01 mais empates que o tamanho do lote (130 com o mesmo carimbo, lote de 50) não se perdem nem repetem', async () => {
+    // Carga em massa: o lote inteiro é um valor só, e mais de uma vez.
+    await fonteDb.query(`create table fonte.leituras_onu as
+      select g as id,
+             case when g between 21 and 150 then timestamp '2026-12-14 03:00:00'
+                  else timestamp '2026-12-01 00:00:00' + (g || ' minutes')::interval end as criado_em
+        from generate_series(1, 200) g`)
+    const ds = await publishSource(conn, 'leituras_onu', { syncMode: 'incremental', incrementalKey: 'criado_em' })
+    await syncAndWait(ds.id)
+    const ids = (await lakeRows(ds.slug)).map((r: any) => Number(r.id))
+    assert.equal(ids.length, 200, 'linhas perdidas ou repetidas no empate')
+    assert.equal(new Set(ids).size, 200, 'linha repetida')
+    // A carga seguinte, sem nada novo, não traz nada de novo.
+    await fonteDb.query(`insert into fonte.leituras_onu values (201, timestamp '2026-12-15 00:00:00')`)
+    await syncAndWait(ds.id)
+    assert.equal(await lakeCount(ds.slug), 201)
   })
 })
 

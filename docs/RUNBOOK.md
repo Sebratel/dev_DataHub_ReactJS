@@ -319,8 +319,9 @@ Decisão D-QLD-3 do comitê (R4, 30/10/2026). Tela: **Operar › Saúde e qualid
   espera. Pausas antigas por fonte fora voltam sozinhas no boot e a cada 15 min.
   Ver `modules/sync/sourceOutage.ts`.
 - **Divergiu, e agora?** Abra a linha: o dia que não bate aponta a causa. Linha
-  a menos num dia com muitos registros de mesmo carimbo = empate na fronteira do
-  lote (QLD-01); linha a mais = registro apagado na fonte (QLD-06); "nunca
+  a menos num dia com muitos registros de mesmo carimbo era o empate na
+  fronteira do lote (QLD-01), corrigido em 12/2026: a carga lê o carimbo da
+  ponta inteiro no lote seguinte; linha a mais = registro apagado na fonte (QLD-06); "nunca
   entram" = chave de criação vazia (QLD-07); "identidade não é única na fonte"
   = a identidade configurada junta linhas diferentes na compactação (QLD-04).
   Identidade **vazia** na fonte faz o mesmo (todas as vazias viram uma linha) e,
