@@ -141,6 +141,10 @@ describe('Defeitos silenciosos que a conciliação acusa', () => {
     assert.equal(run.status, 'diverged')
     assert.deepEqual([run.sourceRows, run.lakeRows], [9, 10])
     assert.equal(run.diffDays[0]?.day, '2026-10-01')
+    // Identidade de uma coluna (id) e varredura ainda desligada: o diagnóstico
+    // sugere ligá-la, em vez de só explicar o problema.
+    assert.match(run.diagnosis, /já tem identidade de uma coluna \(id\)/)
+    assert.match(run.diagnosis, /ligar "Remover apagadas na fonte"/)
   })
 
   it('QLD-07: linha sem chave de criação nunca entra, e a conferência conta', async () => {
