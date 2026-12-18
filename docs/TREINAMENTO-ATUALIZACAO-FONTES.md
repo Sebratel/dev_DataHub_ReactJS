@@ -270,6 +270,16 @@ identidade. O diagnóstico propõe **10 minutos** quando há identidade e chave 
 data; sem identidade, propõe **0** — com folga e sem identidade, você
 garantiria duplicatas.
 
+**Folga da chave numérica (ids):** o mesmo, para quando a chave de carga é um
+número (normalmente o id). A folga em minutos não vale para ela. O campo só
+aparece quando uma das chaves é numérica e só fica ativo com identidade. Cada
+execução relê os últimos N valores da chave. Serve para o **commit tardio**: no
+Postgres o id sai da sequence quando a transação começa, mas a linha só aparece
+no commit. Se a carga roda nesse intervalo, ela lê ids maiores, avança o corte,
+e a linha de id menor nunca mais seria lida. Algumas centenas de valores
+costumam bastar; o número certo depende de quantos ids a tabela gera enquanto
+uma transação longa fica aberta.
+
 ### 3.3 Operar › Regras de atualização (com os agendamentos)
 
 A tabela mostra a regra em vigor de cada conjunto: modo, chaves, identidade,
@@ -644,6 +654,7 @@ treinada conduz e o master só aprova o clique de aplicar.
 | **Defasagem** | quanto tempo faz desde a última sincronização; a coluna **Atualizado** mostra isso por conjunto |
 | **Agendamento** | política nomeada (janela + dias + intervalo) aplicável a vários conjuntos |
 | **Folga de reconferência** | minutos que o watermark rebobina, para pegar carimbo atrasado |
+| **Folga da chave numérica** | valores (ids) que o watermark rebobina, para pegar a linha de commit tardio |
 | **Piso / cutoff** | a partir de que ponto a primeira carga começa |
 
 ---
