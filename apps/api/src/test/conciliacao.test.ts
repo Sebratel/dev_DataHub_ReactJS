@@ -111,8 +111,10 @@ describe('T-QLD-01/03 conciliação que bate', () => {
 })
 
 describe('Defeitos silenciosos que a conciliação acusa', () => {
-  it('QLD-01: o empate na fronteira do lote aparece no dia certo', async () => {
-    // 30 linhas com o MESMO carimbo cruzando o lote de 50: o keyset pula 20.
+  it('QLD-01: o empate na fronteira do lote não perde mais linha, e a conferência bate', async () => {
+    // 30 linhas com o MESMO carimbo cruzando o lote de 50. Até 12/2026 o
+    // keyset pulava 20 delas e a conferência acusava o dia; agora a carga lê o
+    // carimbo da ponta inteiro no lote seguinte.
     await fonteDb.query(`create table fonte.faturas_empate as
       select g as id,
              case when g between 41 and 70 then timestamp '2026-09-30 23:00:00'
@@ -122,11 +124,9 @@ describe('Defeitos silenciosos que a conciliação acusa', () => {
       syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['id'],
     })
     const run = await reconcileAndWait(ds.id)
-    assert.equal(run.status, 'diverged', JSON.stringify(run))
-    assert.equal(run.sourceRows, 120)
-    assert.equal(run.lakeRows, 100)
-    assert.deepEqual(run.diffDays.map((d: any) => [d.day, d.sourceRows, d.lakeRows]), [['2026-09-30', 30, 10]],
-      'só o dia do empate diverge, com as 20 linhas que faltam')
+    assert.equal(run.status, 'match', JSON.stringify(run))
+    assert.deepEqual([run.sourceRows, run.lakeRows], [120, 120])
+    assert.deepEqual(run.diffDays, [])
   })
 
   it('QLD-06: registro apagado na fonte aparece como linha a mais no lake', async () => {
@@ -154,6 +154,12 @@ describe('Defeitos silenciosos que a conciliação acusa', () => {
     assert.equal(run.status, 'diverged', 'os dias batem, mas 4 linhas nunca chegam')
     assert.equal(run.lostRows, 4)
     assert.deepEqual(run.diffDays, [])
+    // O diagnóstico diz a causa de verdade. Antes dizia "os dias ou a soma não
+    // batem" e mandava recarregar — e a recarga nunca traz essas linhas.
+    assert.match(run.diagnosis, /4 linha\(s\) da fonte têm criado_em vazio/)
+    assert.match(run.diagnosis, /recarregar não traz/)
+    assert.match(run.diagnosis, /Fora isso, total, dias e soma de controle batem/)
+    assert.doesNotMatch(run.diagnosis, /Mesmo total de linhas/)
   })
 
   it('cada divergência deixa um alerta registrado, mesmo sem canal cadastrado', async () => {
@@ -161,7 +167,7 @@ describe('Defeitos silenciosos que a conciliação acusa', () => {
     assert.equal(r.status, 200)
     const titulos: string[] = r.body.events.map((e: any) => e.title)
     // O título traz o nome de exibição da fonte, que é o nome da tabela (naming.ts).
-    for (const nome of [/faturas_empate/i, /clientes_del/i, /sem_chave/i]) {
+    for (const nome of [/clientes_del/i, /sem_chave/i]) {
       assert.ok(titulos.some((t) => /^Conciliação divergente: /.test(t) && nome.test(t)), `${nome}: ${JSON.stringify(titulos)}`)
     }
     assert.ok(r.body.events.every((e: any) => e.status === 'no-channel'), 'sem webhook, nada sai — mas fica registrado')
@@ -323,7 +329,7 @@ describe('Correção automática da madrugada (pedido de 26/11/2026)', () => {
     assert.match(motivo.rodando, /carregando/)
   })
 
-  it('recarrega e confere os divergentes: o apagado na fonte volta a bater, o empate de lote continua e diz por quê', async () => {
+  it('recarrega e confere os divergentes: o apagado na fonte volta a bater; o que a recarga não conserta diz por quê', async () => {
     const { runNightlyAutofix } = await import('../modules/quality/autofix.js')
     await fonteDb.query(`create table fonte.autofix_del as
       select g as id, timestamp '2026-10-06' + (g || ' minutes')::interval as criado_em from generate_series(1, 12) g`)
@@ -345,13 +351,13 @@ describe('Correção automática da madrugada (pedido de 26/11/2026)', () => {
     assert.equal((await reconcileAndWait(piso.id)).status, 'diverged')
 
     const pedidos = await runNightlyAutofix(new Date())
-    // Divergentes deste arquivo, todos pequenos: autofix_del e os do QLD-06 e
-    // QLD-01 entram; ficam fora o do QLD-07 (chave vazia: a recarga não o
-    // conserta) e o com piso.
+    // Divergentes deste arquivo, todos pequenos: autofix_del e o do QLD-06
+    // entram; ficam fora o do QLD-07 (chave vazia: a recarga não o conserta) e
+    // o com piso. O do QLD-01 não diverge mais.
     const slugDe = async (tabela: string) =>
       String((await db.query(`select slug from datasets where object_name = $1`, [tabela])).rows[0].slug)
     assert.deepEqual([...pedidos].sort(),
-      [await slugDe('autofix_del'), await slugDe('clientes_del'), await slugDe('faturas_empate')].sort())
+      [await slugDe('autofix_del'), await slugDe('clientes_del')].sort())
     assert.deepEqual(await runNightlyAutofix(new Date()), [], 'a mesma noite não pode corrigir duas vezes')
     assert.equal((await db.query(
       `select 1 from reconcile_runs where dataset_id = $1 and trigger = 'autofix'`, [piso.id])).rowCount, 0)
@@ -369,11 +375,16 @@ describe('Correção automática da madrugada (pedido de 26/11/2026)', () => {
     assert.equal(del.requested_by, 'correção automática')
     assert.equal((await fimDe('clientes_del')).status, 'match')
 
-    // QLD-01 (empate na fronteira do lote) não é defeito de carga: a recarga
-    // relê pelo mesmo caminho e pula as mesmas linhas. A conferência avisa.
-    const empate = await fimDe('faturas_empate')
-    assert.equal(empate.status, 'diverged')
-    assert.ok((empate.notes as string[]).some((n) => /correção automática.*não é de carga/i.test(n)), JSON.stringify(empate.notes))
+    // Recarga que não conserta: a conferência avisa. Nenhum defeito conhecido
+    // passa mais pelo filtro da correção automática sem ser consertado pela
+    // recarga, então a conferência de origem 'autofix' é pedida direto, num
+    // conjunto cujo defeito a recarga não resolve (QLD-07, chave vazia).
+    const { requestReconcile } = await import('../modules/quality/reconcile.js')
+    const semChave = String((await db.query(`select id from datasets where object_name = 'sem_chave'`)).rows[0].id)
+    await requestReconcile(semChave, 'autofix', 'correção automática')
+    const vazia = await fimDe('sem_chave')
+    assert.equal(vazia.status, 'diverged')
+    assert.ok((vazia.notes as string[]).some((n) => /correção automática.*não é de carga/i.test(n)), JSON.stringify(vazia.notes))
 
     // A tela mostra a origem e as regras em vigor.
     const h = await as('admin').get(`/api/v1/quality/datasets/${ds.id}/reconciliations`)

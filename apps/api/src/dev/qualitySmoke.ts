@@ -9,7 +9,7 @@
 // Uso: npm run quality:smoke --workspace apps/api
 import {
   bandOf, ineligibleReason, planReconcile, parseLocal, timestampLocal, MENOR_DATA,
-  sourceCountSql, sourceLostSql, lakeCountSql, lakeDupSql, diagnose, toBucket, compareBuckets, isMatch, sameSum,
+  sourceCountSql, sourceLostSql, sourceEmptyIdentitySql, emptyIdentityLoss, lakeCountSql, lakeDupSql, diagnose, toBucket, compareBuckets, isMatch, sameSum,
   type PlanDataset, type PlanRules, type DiagnosisInput,
 } from '../modules/quality/reconcilePlan.js'
 import { alertText, validateWebhookUrl, webhookHint } from '../modules/alerts/notify.js'
@@ -117,6 +117,13 @@ console.log('\n── plano: snapshot e chave numérica ──')
 {
   const p = planReconcile(base({ incrementalKey: 'id', watermark: '98765' }), R, NOW)
   check('chave numérica compara o total até o watermark', p.ok && p.method === 'total' && p.upper === '98765')
+}
+{
+  const p = planReconcile(base({ incrementalKey: 'id', watermark: '98765', watermarkLagValues: 500 }), R, NOW)
+  check('folga numérica: o que a próxima carga relê fica fora dos dois lados', p.ok && p.upper === '98265')
+  check('folga numérica: a nota diz quantos valores', p.ok && p.notes.some((n) => /últimos 500 valores/.test(n)))
+  const s = planReconcile(base({ incrementalKey: 'id', watermark: '98765', watermarkLagValues: 500, dedupeKeys: [] }), R, NOW)
+  check('folga numérica sem identidade não vale (o ingest não rebobina)', s.ok && s.upper === '98765')
 }
 {
   const p = planReconcile(base({
@@ -258,6 +265,29 @@ console.log('\n── diagnóstico da divergência ──')
   check('mesmo total, dias diferentes: linha alterada', /Mesmo total/.test(d({})))
   check('snapshot: não manda recarregar', !/recarga completa/.test(d({ syncMode: 'snapshot', lakeRows: 455 })))
   check('sem como medir repetidas: avisa', /Não deu para descartar/.test(d({ lakeRows: 455, lakeDup: null, dupBy: null })))
+  // Causas que a recarga não conserta: o diagnóstico não pode mandar recarregar.
+  const soVazia = d({ lostRows: 147_963, lostKeys: 'created_at', otherwiseMatch: true })
+  check('chave vazia com o resto batendo: diz a causa, não "os dias ou a soma não batem"',
+    /147\.963 linha\(s\) da fonte têm created_at vazio/.test(soVazia) && !/Mesmo total/.test(soVazia), soVazia)
+  check('chave vazia: avisa que a recarga não traz', /recarregar não traz/.test(soVazia) && !/recarga completa corrige/.test(soVazia))
+  check('chave vazia: diz que o resto bate', /Fora isso, total, dias e soma de controle batem/.test(soVazia))
+  const identVazia = d({ lakeRows: 538, sourceRows: 1000, emptyIdentityLoss: 462, identityBy: 'contracted_service_id' })
+  check('identidade vazia explica tudo o que falta: não manda recarregar',
+    /462 linha\(s\) somem/.test(identVazia) && /explica as 462/.test(identVazia) && !/recarga completa traz/.test(identVazia), identVazia)
+  const parcial = d({ lakeRows: 90, sourceRows: 100, dupIdentity: 4, identityBy: 'id' })
+  check('identidade repetida explica só parte: o resto ganha o diagnóstico de carga com a conta certa',
+    /se repete na fonte: 4/.test(parcial) && /Além disso: Faltam 6/.test(parcial), parcial)
+  check('snapshot ignora as causas de configuração', !/nunca entram/.test(d({ syncMode: 'snapshot', lostRows: 5 })))
+  {
+    const plan = { keyField: { key: 'criado_em', column: 'dt' }, lower: '2026-01-01', upper: '2026-02-01' }
+    const pg = sourceEmptyIdentitySql('postgres', '"s"."t"', plan, [{ key: 'a', column: 'ca' }, { key: 'b', column: 'cb' }])
+    check('identidade vazia: qualquer coluna vazia conta', pg.sql.includes('("ca" is null or "cb" is null)'), pg.sql)
+    check('identidade vazia: distinct pelas colunas, na mesma janela', pg.sql.includes('select distinct "ca", "cb" from "s"."t" where "dt" is not null and "dt" >= $1'))
+    eq('identidade vazia: Postgres reaproveita os parâmetros', pg.params, ['2026-01-01', '2026-02-01'])
+    const my = sourceEmptyIdentitySql('mysql', '`s`.`t`', plan, [{ key: 'a', column: 'ca' }])
+    eq('identidade vazia: MySQL repete os parâmetros', my.params, ['2026-01-01', '2026-02-01', '2026-01-01', '2026-02-01'])
+    eq('perda pela identidade vazia', [emptyIdentityLoss(463, 1), emptyIdentityLoss(0, 0), emptyIdentityLoss(1, 1), emptyIdentityLoss(10, 3)], [462, 0, 0, 7])
+  }
   const sql = lakeDupSql('/lake/x/*.parquet', { keyField: { key: 'criado_em', column: 'dt', isDate: true }, lower: '2026-01-01', upper: null }, ['a', 'b'])
   check('repetidas no lake: mesma janela da contagem', sql.includes("\"criado_em\" >= cast('2026-01-01' as timestamp)"))
   check('repetidas no lake: distinct pelas colunas da chave, sem nulas', sql.includes('select distinct "a", "b"') && sql.includes('"a" is not null and "b" is not null'))
