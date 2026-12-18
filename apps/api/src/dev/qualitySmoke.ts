@@ -119,6 +119,13 @@ console.log('\n── plano: snapshot e chave numérica ──')
   check('chave numérica compara o total até o watermark', p.ok && p.method === 'total' && p.upper === '98765')
 }
 {
+  const p = planReconcile(base({ incrementalKey: 'id', watermark: '98765', watermarkLagValues: 500 }), R, NOW)
+  check('folga numérica: o que a próxima carga relê fica fora dos dois lados', p.ok && p.upper === '98265')
+  check('folga numérica: a nota diz quantos valores', p.ok && p.notes.some((n) => /últimos 500 valores/.test(n)))
+  const s = planReconcile(base({ incrementalKey: 'id', watermark: '98765', watermarkLagValues: 500, dedupeKeys: [] }), R, NOW)
+  check('folga numérica sem identidade não vale (o ingest não rebobina)', s.ok && s.upper === '98765')
+}
+{
   const p = planReconcile(base({
     dedupeKeys: ['codigo'],
     fields: [{ key: 'criado_em', sourceColumn: 'criado_em', type: 'date' }, { key: 'valor', sourceColumn: 'valor', type: 'number' }],

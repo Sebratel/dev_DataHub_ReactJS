@@ -68,7 +68,7 @@ const DATASET_COLUMNS = `
   d.row_count, d.last_sync_at, d.updated_at, d.kind, d.transform_sql,
   d.connection_id, d.schema_name, d.object_name,
   d.sync_mode, d.incremental_key, d.incremental_key_2, d.sync_cadence, d.sync_since,
-  d.sync_since_days, d.dedupe_keys, d.watermark_lag_minutes, d.schedule_id,
+  d.sync_since_days, d.dedupe_keys, d.watermark_lag_minutes, d.watermark_lag_values, d.delete_sweep_hours, d.last_delete_sweep_at, d.schedule_id,
   d.databricks_enabled, d.databricks_mode, d.databricks_layer,
   (select count(*) from dataset_fields f where f.dataset_id = d.id and not f.hidden) as field_count`
 
@@ -108,6 +108,9 @@ function toSummary(row: Record<string, unknown>, admin: boolean): DatasetSummary
           ? null : Number(row.sync_since_days),
         dedupeKeys: (row.dedupe_keys as string[]) ?? [],
         watermarkLagMinutes: Number(row.watermark_lag_minutes ?? 0),
+        watermarkLagValues: Number(row.watermark_lag_values ?? 0),
+        deleteSweepHours: Number(row.delete_sweep_hours ?? 0),
+        lastDeleteSweepAt: row.last_delete_sweep_at ? new Date(row.last_delete_sweep_at as string).toISOString() : null,
         scheduleId: (row.schedule_id as string) ?? null,
       },
       databricks: {

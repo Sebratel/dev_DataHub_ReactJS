@@ -13,7 +13,7 @@
 // ─────────────────────────────────────────────────────────────────────────
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { as, shutdown, connectTestSource, fonteDb, publishSource, syncAndWait, lakeCount, lakeRows } from './harness.js'
+import { as, db, shutdown, connectTestSource, fonteDb, publishSource, syncAndWait, lakeCount, lakeRows } from './harness.js'
 
 let conn = ''
 let contratosSlug = '' // o nome nasce no padrão (bronze_<fonte>_contratos), não é mais o da tabela
@@ -119,19 +119,127 @@ describe('QLD-03 folga de reconferência sem identidade', () => {
   })
 })
 
+describe('Folga em chave numérica (commit tardio)', () => {
+  // A linha de id 7 "saiu da sequence" antes da carga, mas só aparece depois
+  // dela (commit tardio): o watermark já está em 10.
+  const cenario = async (tabela: string, sync: Record<string, unknown>) => {
+    await fonteDb.query(`create table fonte.${tabela} as
+      select g as id, 'v' || g as valor from generate_series(1, 10) g where g <> 7`)
+    const ds = await publishSource(conn, tabela, { syncMode: 'incremental', incrementalKey: 'id', ...sync })
+    await syncAndWait(ds.id)
+    await fonteDb.query(`insert into fonte.${tabela} values (7, 'v7'), (11, 'v11')`)
+    await syncAndWait(ds.id)
+    return ds
+  }
+
+  it('sem folga, a linha que aparece atrás do watermark se perde (o defeito)', async () => {
+    const ds = await cenario('incid_sem_folga', { dedupeKeys: ['id'] })
+    assert.equal(await lakeCount(ds.slug), 10, 'o 7 ficou para trás do corte')
+  })
+
+  it('com folga de N valores, a próxima carga relê e traz a linha, sem duplicar', async () => {
+    const ds = await cenario('incid_com_folga', { dedupeKeys: ['id'], watermarkLagValues: 5 })
+    const ids = (await lakeRows(ds.slug)).map((r: any) => Number(r.id)).sort((a, b) => a - b)
+    assert.deepEqual(ids, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    // Uma terceira carga relê a janela de novo: a compactação junta, não soma.
+    await syncAndWait(ds.id)
+    assert.equal(await lakeCount(ds.slug), 11)
+  })
+
+  it('folga numérica sem identidade é recusada (a releitura duplicaria)', async () => {
+    await fonteDb.query(`create table fonte.incid_sem_ident as select g as id from generate_series(1, 3) g`)
+    const p = await as('admin').post('/api/v1/datasets', { connectionId: conn, schema: 'fonte', table: 'incid_sem_ident' })
+    const r = await as('master').patch(`/api/v1/datasets/${p.body.id}/sync-config`, {
+      syncMode: 'incremental', incrementalKey: 'id', watermarkLagValues: 5,
+    })
+    assert.equal(r.status, 400, JSON.stringify(r.body))
+    assert.match(r.body.error, /identidade da linha/)
+  })
+
+  it('quem salva sem mandar o campo (padronização, autotune) não zera a folga', async () => {
+    await fonteDb.query(`create table fonte.incid_mantem as select g as id from generate_series(1, 3) g`)
+    const ds = await publishSource(conn, 'incid_mantem', { syncMode: 'incremental', incrementalKey: 'id', dedupeKeys: ['id'], watermarkLagValues: 50 })
+    const r = await as('master').patch(`/api/v1/datasets/${ds.id}/sync-config`, {
+      syncMode: 'incremental', incrementalKey: 'id', dedupeKeys: ['id'], syncCadence: 'hourly',
+    })
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    const d = await as('admin').get(`/api/v1/datasets/${ds.slug}`)
+    const sync = (d.body.dataset ?? d.body).sync
+    assert.equal(sync.watermarkLagValues, 50, JSON.stringify(sync))
+  })
+})
+
 describe('QLD-06 exclusão na fonte', () => {
-  it('QLD-06 registro apagado na fonte some do lake', {
-    todo: 'QLD-06: o incremental só lê o novo/editado; o apagado continua no lake e infla contagens.',
-  }, async () => {
+  // A varredura de exclusões é opcional por conjunto (delete_sweep_hours):
+  // ela lê todas as chaves da tabela na fonte, então quem liga decide.
+  it('QLD-06 com a varredura de exclusões ligada, o registro apagado na fonte some do lake', async () => {
     await fonteDb.query(`create table fonte.clientes as
       select g as id, timestamp '2026-10-01' + (g || ' minutes')::interval as criado_em from generate_series(1, 10) g`)
     const ds = await publishSource(conn, 'clientes', {
-      syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['id'],
+      syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['id'], deleteSweepHours: 24,
     })
     await syncAndWait(ds.id)
     await fonteDb.query('delete from fonte.clientes where id = 3')
     await syncAndWait(ds.id)
+    const ids = (await lakeRows(ds.slug)).map((r: any) => Number(r.id)).sort((a, b) => a - b)
+    assert.deepEqual(ids, [1, 2, 4, 5, 6, 7, 8, 9, 10])
+    const run = (await db.query(
+      `select deleted_rows from sync_runs where dataset_id = $1 order by started_at desc limit 1`, [ds.id])).rows[0]
+    assert.equal(Number(run.deleted_rows), 1)
+  })
+
+  it('a varredura respeita o intervalo: dentro dele a carga não relê as chaves', async () => {
+    await fonteDb.query(`create table fonte.clientes_int as
+      select g as id, timestamp '2026-10-01' + (g || ' minutes')::interval as criado_em from generate_series(1, 10) g`)
+    const ds = await publishSource(conn, 'clientes_int', {
+      syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['id'], deleteSweepHours: 24,
+    })
+    await syncAndWait(ds.id) // carga completa: não varre (já leu tudo)
+    await syncAndWait(ds.id) // 1ª incremental: varre
+    await fonteDb.query('delete from fonte.clientes_int where id = 5')
+    await syncAndWait(ds.id) // dentro das 24 h: não varre
+    assert.equal(await lakeCount(ds.slug), 10, 'varreu antes do intervalo')
+    await db.query(`update datasets set last_delete_sweep_at = now() - interval '25 hours' where id = $1`, [ds.id])
+    await syncAndWait(ds.id)
     assert.equal(await lakeCount(ds.slug), 9)
+  })
+
+  it('identidade de texto também é varrida', async () => {
+    await fonteDb.query(`create table fonte.etiquetas as
+      select 'T-' || g as codigo, timestamp '2026-10-01' + (g || ' minutes')::interval as criado_em from generate_series(1, 6) g`)
+    const ds = await publishSource(conn, 'etiquetas', {
+      syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['codigo'], deleteSweepHours: 1,
+    })
+    await syncAndWait(ds.id)
+    await fonteDb.query(`delete from fonte.etiquetas where codigo in ('T-2', 'T-6')`)
+    await syncAndWait(ds.id)
+    const cods = (await lakeRows(ds.slug)).map((r: any) => String(r.codigo)).sort()
+    assert.deepEqual(cods, ['T-1', 'T-3', 'T-4', 'T-5'])
+  })
+
+  it('remoção grande demais é recusada e nada sai do lake (fonte que "sumiu" não apaga o lake)', async () => {
+    await fonteDb.query(`create table fonte.leituras_grandes as
+      select g as id, timestamp '2026-10-01' + (g || ' seconds')::interval as criado_em from generate_series(1, 3000) g`)
+    const ds = await publishSource(conn, 'leituras_grandes', {
+      syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['id'], deleteSweepHours: 1,
+    })
+    await syncAndWait(ds.id)
+    await fonteDb.query('delete from fonte.leituras_grandes where id > 1000') // 2.000 de 3.000: 66%
+    await syncAndWait(ds.id)
+    assert.equal(await lakeCount(ds.slug), 3000)
+    const run = (await db.query(
+      `select deleted_rows from sync_runs where dataset_id = $1 order by started_at desc limit 1`, [ds.id])).rows[0]
+    assert.equal(Number(run.deleted_rows), 0)
+  })
+
+  it('a regra recusa varredura sem identidade de uma coluna', async () => {
+    await fonteDb.query(`create table fonte.sem_ident_sweep as select g as id, g as outro, now()::timestamp as criado_em from generate_series(1, 3) g`)
+    const p = await as('admin').post('/api/v1/datasets', { connectionId: conn, schema: 'fonte', table: 'sem_ident_sweep' })
+    const r = await as('master').patch(`/api/v1/datasets/${p.body.id}/sync-config`, {
+      syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['id', 'outro'], deleteSweepHours: 24,
+    })
+    assert.equal(r.status, 400, JSON.stringify(r.body))
+    assert.match(r.body.error, /UMA coluna/)
   })
 })
 

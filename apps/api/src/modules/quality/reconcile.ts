@@ -64,6 +64,7 @@ async function loadDataset(datasetId: string): Promise<{ row: Record<string, any
       dedupeKeys: ((row.dedupe_keys as string[] | null) ?? []).filter(Boolean),
       watermark: normalizaWatermark(row.watermark ?? null),
       watermarkLagMinutes: Number(row.watermark_lag_minutes ?? 0),
+      watermarkLagValues: Number(row.watermark_lag_values ?? 0),
       syncSince: row.sync_since ?? null,
       syncSinceDays: row.sync_since_days == null ? null : Number(row.sync_since_days),
       lastFullReloadAt: row.last_full_reload_at ? new Date(row.last_full_reload_at) : null,

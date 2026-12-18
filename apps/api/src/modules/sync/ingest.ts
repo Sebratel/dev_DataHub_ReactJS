@@ -24,6 +24,7 @@ import { recencyExpression, type RecencyKey } from './recency.js'
 import { publicarDataset } from '../databricks/publish.js'
 import { notifyDataset } from '../alerts/notify.js'
 import { errorText, onSourceFailure, onSourceSuccess } from './sourceOutage.js'
+import { sweepDue, sweepDeleted, sweepIneligible } from './deleteSweep.js'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -36,6 +37,26 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 // (ilimitada) continua sendo pega e uma carga legítima passa.
 export function excedeTeto(lidasNaPassada: number, maxRows: number): boolean {
   return maxRows > 0 && lidasNaPassada > maxRows
+}
+
+// Folga em chave NUMÉRICA: rebobina o corte N valores (watermark_lag_values).
+//
+// É o par da folga em minutos para chave de data. No Postgres o id sai da
+// sequence quando a transação começa, e a linha só aparece no commit: uma carga
+// que roda nesse intervalo lê ids maiores, avança o watermark, e a linha de id
+// menor — que aparece depois — nunca mais é lida (assignment_incidents, 12/2026).
+//
+// Só rebobina com identidade da linha: a releitura traz de novo linhas que já
+// estão no lake, e é a compactação por identidade que as junta. Watermark que
+// não é número inteiro seguro passa intacto — rebobinar um texto, ou um número
+// que o double arredonda, apontaria o corte para lugar nenhum.
+export function laggedNumeric(mark: string, lagValues: number, temIdentidade: boolean): string {
+  if (!lagValues || lagValues < 0 || !temIdentidade) return mark
+  const s = String(mark).trim()
+  if (!/^-?\d+$/.test(s)) return mark
+  const v = Number(s)
+  if (!Number.isSafeInteger(v)) return mark
+  return String(v - lagValues)
 }
 
 // Data no formato que as FONTES entendem: 'AAAA-MM-DD HH:MM:SS.mmm' em hora
@@ -628,14 +649,18 @@ async function runSync(datasetId: string): Promise<string> {
           ? timestampLocal(new Date(Date.now() - Number(ds.sync_since_days) * 86_400_000))
           : null
 
+      // A folga numérica relê linhas que já estão no lake: só a identidade
+      // (compactação) impede que entrem duas vezes. Sem ela, não rebobina.
+      const dedupeAtivo = ((ds.dedupe_keys as string[] | null) ?? []).filter(Boolean).length > 0
       // Folga de reconferência: rebobina o watermark N minutos. Sem ela, uma
       // edição que chega com carimbo ANTERIOR ao watermark (transação longa,
       // relógio da fonte atrasado) fica para trás do corte e some para sempre.
       // Só faz sentido em chave de data — em chave numérica, subtrair minutos
       // não significa nada, então passa direto.
       const lagged = (mark: string, isDate: boolean): string => {
+        if (!isDate) return laggedNumeric(mark, Number(ds.watermark_lag_values ?? 0), dedupeAtivo)
         const lag = Number(ds.watermark_lag_minutes ?? 0)
-        if (!lag || !isDate) return mark
+        if (!lag) return mark
         const t = new Date(mark)
         if (Number.isNaN(t.getTime())) return mark
         return timestampLocal(new Date(t.getTime() - lag * 60_000))
@@ -887,6 +912,41 @@ async function runSync(datasetId: string): Promise<string> {
       }
     }
 
+    // Varredura de exclusões (QLD-06): só na carga incremental que NÃO releu a
+    // fonte inteira — a completa já substituiu o lake. Depois da compactação,
+    // para comparar com o lake já sem repetidas.
+    let deletedRows: number | null = null
+    const dedupeKeysSweep = ((ds.dedupe_keys as string[] | null) ?? []).filter(Boolean)
+    if (mode === 'incremental' && !replaceParts && listParquet(dir).length
+      && sweepDue(Number(ds.delete_sweep_hours ?? 0), ds.last_delete_sweep_at ? new Date(ds.last_delete_sweep_at) : null)
+      && !sweepIneligible(mode, dedupeKeysSweep, fields as { key: string; type: string }[])) {
+      const f = (fields as { key: string; type: string; source_column: string }[]).find((x) => x.key === dedupeKeysSweep[0])!
+      const kc = q(f.source_column)
+      const ph = def.kind === 'mysql' ? '?' : '$1'
+      const t0 = Date.now()
+      const r = await sweepDeleted({
+        runId: String(run.id), dir, key: f.key, type: f.type as 'number' | 'text',
+        batchSize, pauseMs: batchPauseMs, checkCancel,
+        readKeys: async (after) => (await querySource(String(ds.connection_id),
+          `select ${kc} as k from ${from} where ${kc} is not null${after != null ? ` and ${kc} > ${ph}` : ''} ` +
+          `order by ${kc} limit ${batchSize}`, after != null ? [after] : [])).rows.map((x) => x.k),
+      })
+      deletedRows = r.removed
+      await db.query(`update datasets set last_delete_sweep_at = now() where id = $1`, [datasetId])
+      if (r.final) await uploadToGcs(r.final, String(ds.tenant_slug), String(ds.slug))
+      console.log(`[sync] ${ds.slug}: varredura de exclusões — ${r.sourceKeys} chave(s) na fonte, ` +
+        `${r.removed} linha(s) removida(s) do lake em ${Date.now() - t0} ms.`)
+      if (r.refused) {
+        console.warn(`[sync] ${ds.slug}: varredura de exclusões recusada — ${r.refused}`)
+        void notifyDataset(datasetId, {
+          key: `sweep:refused:${datasetId}`,
+          kind: 'sweep-refused',
+          title: `Varredura de exclusões recusada: ${ds.name}`,
+          lines: [`Conjunto ${ds.slug}.`, r.refused],
+        })
+      }
+    }
+
     // Contagem oficial vem do lake (fonte não é retocada).
     const count = listParquet(dir).length
       ? Number((await duckQuery(`select count(*) as n from read_parquet('${parquetGlob(dir)}')`)).rows[0]?.n ?? 0)
@@ -914,8 +974,8 @@ async function runSync(datasetId: string): Promise<string> {
       .catch((e) => console.warn(`[sync] aviso de fonte de volta falhou: ${(e as Error).message}`))
     await db.query(
       `update sync_runs set status = 'done', rows = $2, bytes = $3, finished_at = now(),
-                           compacted = $4, compact_ms = $5, parts = $6 where id = $1`,
-      [run.id, total, dirBytes(dir), compacted, compactMs, listParquet(dir).length],
+                           compacted = $4, compact_ms = $5, parts = $6, deleted_rows = $7 where id = $1`,
+      [run.id, total, dirBytes(dir), compacted, compactMs, listParquet(dir).length, deletedRows],
     )
     console.log(`[sync] ${ds.slug}: ${mode}, ${total} linha(s) novas, total no lake ${count}.`)
     // Publicação no Databricks: DEPOIS de a sincronização estar fechada no
