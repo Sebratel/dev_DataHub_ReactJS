@@ -74,8 +74,9 @@ export function removeDatasetDir(tenant: string, slug: string): boolean {
   return true
 }
 
-export function clearParquet(dir: string, except?: string): void {
-  for (const f of listParquet(dir)) if (f !== except) unlinkSync(f)
+export function clearParquet(dir: string, except?: string | string[]): void {
+  const manter = new Set(except == null ? [] : Array.isArray(except) ? except : [except])
+  for (const f of listParquet(dir)) if (!manter.has(f)) unlinkSync(f)
 }
 
 // ── Parte EM ESCRITA ─────────────────────────────────────────────────────
