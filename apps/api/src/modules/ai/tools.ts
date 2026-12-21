@@ -13,7 +13,8 @@
 //     não-admin, porque o resultado sai da empresa. Pergunta de negócio cruza
 //     contrato, fatura e cliente; sem JOIN o assistente não chegava lá.
 // ─────────────────────────────────────────────────────────────────────────
-import type { QueryDef, SessionUser, FieldType } from '@datahub/shared'
+import type { QueryDef, SessionUser, FieldType, NotebookParam, NotebookParamBinding } from '@datahub/shared'
+import { notebookParamsUsed } from '@datahub/shared'
 import { db, dbDriver } from '../../db/pool.js'
 import { config } from '../../core/config.js'
 import { datasetDir, parquetGlob, listParquet } from '../../core/lake.js'
@@ -29,6 +30,7 @@ import { embedQuery, toVectorLiteral, embeddingsEnabled } from './embeddings.js'
 import { conhecimentoDaTabela, conhecimentoDoPacote } from './knowledge.js'
 import { perfilDoConjunto, chavePerfil } from './profile.js'
 import type { AiToolDef } from './provider.js'
+import { aplicaParametros, bindsPadrao, validaDefinicoes } from '../notebooks/params.js'
 
 export const AI_TOOLS: AiToolDef[] = [
   {
@@ -160,7 +162,10 @@ export const WIDGET_BUILDER_TOOLS: AiToolDef[] = [
 // roda de novo, ajusta e compartilha. É o "relatório" que sobrevive à conversa.
 export const CREATE_NOTEBOOK_TOOL: AiToolDef = {
   name: 'create_notebook',
-  description: 'Salva a análise como um Notebook da pessoa (privado, no nome dela): células de texto (markdown) explicando e células SQL com as consultas que você usou. Use quando pedirem relatório, análise para guardar/compartilhar, ou "monta um notebook". Cada célula SQL é conferida antes de salvar; se alguma falhar, corrija e chame de novo. Depois, dê o link na resposta.',
+  description: 'Salva a análise como um Notebook da pessoa (privado, no nome dela): células de texto (markdown) explicando e células SQL com as consultas que você usou. Use quando pedirem relatório, análise para guardar/compartilhar, ou "monta um notebook". '
+    + 'FILTROS: quando a análise tem um recorte que a pessoa vai querer trocar (plano, cidade, equipe, período, status, um id), NÃO fixe o valor no SQL nem peça para "editar o where": declare um filtro em "params" e escreva :nome no SQL. A barra de filtros aparece no topo do notebook e quem só lê troca o valor sem abrir o SQL. '
+    + 'Padrões: escolha única com opção "todos" → where (:plano is null or plano = :plano) e default vazio; várias escolhas → multiple: true e where plano in (:planos) (com default preenchido); período → dois filtros date (:de, :ate) com default. Para listas, prefira optionsSql (select distinct coluna from conjunto order by 1) a options fixas. '
+    + 'Cada célula SQL é conferida antes de salvar, com os valores default dos filtros; se alguma falhar, corrija e chame de novo. Depois, dê o link na resposta e diga quais filtros o notebook tem.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -176,6 +181,27 @@ export const CREATE_NOTEBOOK_TOOL: AiToolDef = {
             source: { type: 'string' },
           },
           required: ['kind', 'source'],
+          additionalProperties: false,
+        },
+      },
+      params: {
+        type: 'array',
+        description: 'Filtros do notebook (opcional). Cada um vira um campo no topo; no SQL, escreva :name onde o valor entra. Não use filtro em análise que não tem recorte a trocar.',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'Nome no SQL, sem os dois-pontos: minúsculas, números e "_" (ex.: plano, cidade, de, ate).' },
+            label: { type: 'string', description: 'Rótulo na barra (ex.: "Plano de acesso").' },
+            type: { type: 'string', enum: ['text', 'number', 'date'], description: 'Tipo do valor. date = AAAA-MM-DD.' },
+            optionsSql: { type: 'string', description: 'Consulta cuja 1ª coluna dá as escolhas (ex.: select distinct plano from prata_voalle_contratos order by 1).' },
+            options: { type: 'array', items: { type: 'string' }, description: 'Escolhas fixas, quando são poucas e conhecidas.' },
+            multiple: { type: 'boolean', description: 'Várias escolhas (só com lista). No SQL: coluna in (:name).' },
+            default: {
+              anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+              description: 'Valor inicial. Vazio/ausente = NULL (use com o padrão :x is null or …).',
+            },
+          },
+          required: ['name', 'type'],
           additionalProperties: false,
         },
       },
@@ -579,11 +605,17 @@ async function runQuery(def: QueryDef, user: SessionUser): Promise<ToolOutcome> 
 // conjuntos que a pessoa lê, validação pela árvore, projeção protegida. A única
 // diferença é a máscara: aqui ela vale SEMPRE (admin: false), como no resto
 // do que vai para a IA.
-async function prepararSqlDaIa(user: SessionUser, sql: string, admin: boolean) {
+//
+// `binds` só vem do create_notebook: as células com filtro (:nome) são
+// conferidas com o valor inicial de cada filtro (notebooks/params.ts).
+async function prepararSqlDaIa(
+  user: SessionUser, original: string, admin: boolean, binds?: Record<string, NotebookParamBinding>,
+) {
+  const { sql, values } = binds ? aplicaParametros(original, binds) : { sql: original, values: [] as unknown[] }
   validateTransformSql(sql)
   await assertReferencesAllowed(user.tenant, sql, user)
   const refs = await lakeRefs(user.tenant, { user })
-  return { refs, ...(await compileNotebookSql(sql, refs, { admin })) }
+  return { refs, values, ...(await compileNotebookSql(sql, refs, { admin })) }
 }
 
 // Texto longo numa célula só gasta a leitura do modelo; o começo basta.
@@ -646,6 +678,11 @@ async function createNotebook(input: Record<string, unknown>, user: SessionUser)
     .filter((c) => c.source)
   if (!cells.length) return { content: 'Informe as células em "cells".', isError: true }
   if (cells.length > MAX_CELULAS) return { content: `No máximo ${MAX_CELULAS} células.`, isError: true }
+  let params: NotebookParam[]
+  try { params = validaDefinicoes(input.params) } catch (e) {
+    return { content: `Nada foi salvo. Filtros: ${(e as Error).message}`, isError: true }
+  }
+  const binds = bindsPadrao(params)
 
   // Toda célula SQL roda (uma linha) antes de salvar: notebook que abre com
   // erro é pior que nenhum. Roda com o papel real da pessoa — o notebook é
@@ -654,14 +691,31 @@ async function createNotebook(input: Record<string, unknown>, user: SessionUser)
   for (const [i, c] of cells.entries()) {
     if (c.kind !== 'sql') continue
     try {
-      const { sql: wrapped, refs } = await prepararSqlDaIa(user, c.source, user.roles.includes('admin'))
+      const { sql: wrapped, refs, values } = await prepararSqlDaIa(user, c.source, user.roles.includes('admin'), binds)
       try {
-        await duckQuery(`select * from (${wrapped}) as __ia limit 1`, [], { timeoutMs: config.duck.queryTimeoutMs, adhoc: true })
+        await duckQuery(`select * from (${wrapped}) as __ia limit 1`, values, { timeoutMs: config.duck.queryTimeoutMs, adhoc: true })
       } catch (e) { throw friendlyDuckError(e as Error, refs) }
     } catch (e) {
       erros.push(`célula ${i + 1}: ${(e as Error).message}`)
     }
   }
+  // A lista de escolhas também roda: filtro que abre vazio é filtro quebrado.
+  for (const p of params) {
+    if (!p.optionsSql) continue
+    try {
+      const { sql: wrapped, refs, values } = await prepararSqlDaIa(user, p.optionsSql, user.roles.includes('admin'), binds)
+      try {
+        await duckQuery(`select * from (${wrapped}) as __ia limit 1`, values, { timeoutMs: config.duck.queryTimeoutMs, adhoc: true })
+      } catch (e) { throw friendlyDuckError(e as Error, refs) }
+    } catch (e) {
+      erros.push(`optionsSql do filtro :${p.name}: ${(e as Error).message}`)
+    }
+  }
+  // Filtro declarado e não usado, ou usado e não declarado: o primeiro é ruído
+  // na barra, o segundo já caiu acima como erro da célula.
+  const usados = new Set(cells.filter((c) => c.kind === 'sql').flatMap((c) => notebookParamsUsed(c.source)))
+  const soltos = params.filter((p) => !usados.has(p.name)).map((p) => ':' + p.name)
+  if (soltos.length) erros.push(`filtro sem uso em nenhuma célula SQL: ${soltos.join(', ')} — use no SQL ou tire de "params"`)
   if (erros.length) {
     return { content: `Nada foi salvo. Corrija e chame de novo:\n- ${erros.join('\n- ')}`, isError: true }
   }
@@ -673,12 +727,17 @@ async function createNotebook(input: Record<string, unknown>, user: SessionUser)
   for (let i = 2; taken.has(slug); i++) slug = `${base}-${i}`
   const comId = cells.map((c, i) => ({ id: `c${i + 1}`, kind: c.kind, source: c.source }))
   await db.query(
-    `insert into notebooks (tenant_id, slug, name, description, cells, visibility, owner_email)
-     values ($1,$2,$3,$4,$5,'private',$6)`,
-    [tenant.id, slug, name, String(input.description ?? '').slice(0, 500), JSON.stringify(comId), user.email],
+    `insert into notebooks (tenant_id, slug, name, description, cells, params, visibility, owner_email)
+     values ($1,$2,$3,$4,$5,$6,'private',$7)`,
+    [tenant.id, slug, name, String(input.description ?? '').slice(0, 500), JSON.stringify(comId),
+     JSON.stringify(params), user.email],
   )
   return {
-    content: JSON.stringify({ ok: true, slug, link: `/notebooks/${slug}`, celulas: comId.length, visibilidade: 'privado (só a pessoa vê; ela pode compartilhar)' }),
+    content: JSON.stringify({
+      ok: true, slug, link: `/notebooks/${slug}`, celulas: comId.length,
+      filtros: params.map((p) => p.label || p.name),
+      visibilidade: 'privado (só a pessoa vê; ela pode compartilhar)',
+    }),
     notebook: { slug, name },
   }
 }
