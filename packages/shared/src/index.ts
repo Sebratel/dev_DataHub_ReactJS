@@ -793,6 +793,83 @@ export interface NotebookSummary {
 
 export interface Notebook extends Omit<NotebookSummary, 'cell_count'> {
   cells: NotebookCell[]
+  /** Filtros do notebook (ver NotebookParam). Notebook antigo: lista vazia. */
+  params?: NotebookParam[]
+}
+
+// ── Filtros do notebook (parâmetros, como os widgets do Databricks) ─────
+// No SQL, o valor variável é escrito `:nome`. A barra de filtros no topo tem
+// um campo por filtro; trocar o valor roda de novo as células que o usam. O
+// valor NUNCA é colado no texto do SQL: o servidor troca `:nome` por um `?` e
+// manda o valor separado para o motor (notebooks/params.ts).
+export type NotebookParamType = 'text' | 'number' | 'date'
+
+export interface NotebookParam {
+  /** Como aparece no SQL, sem os dois-pontos: `plano` → `:plano`. */
+  name: string
+  /** Rótulo na barra de filtros. Vazio = o nome. */
+  label?: string
+  type: NotebookParamType
+  /** Lista fixa de escolhas. Com ela (ou optionsSql) o campo vira seleção. */
+  options?: string[]
+  /** Escolhas vindas de uma consulta: a 1ª coluna, ex. `select distinct plano from …`. */
+  optionsSql?: string
+  /** Várias escolhas (só com lista). No SQL, use dentro de `in (:nome)`. */
+  multiple?: boolean
+  /** Valor inicial. Vazio = sem valor (o SQL recebe NULL). */
+  default?: string | string[]
+}
+
+/** Valor de um filtro como vai na execução: tipo + o que está escolhido. */
+export interface NotebookParamBinding {
+  type: NotebookParamType
+  multiple?: boolean
+  value: string | string[] | null
+}
+
+export const NOTEBOOK_PARAM_NAME = /^[a-z_][a-z0-9_]{0,39}$/
+export const NOTEBOOK_MAX_PARAMS = 20
+
+// Antes do `:` só pode vir espaço, parêntese, vírgula ou operador. É o que
+// separa o filtro de `x::int` (conversão), `lista[1:n]` (fatia) e
+// `{'a':b}` (struct). Texto entre aspas e comentário são pulados inteiros.
+const ANTES_DO_FILTRO = /[\s(,=<>!+\-*/|%]/
+
+/** Cada `:nome` do SQL, na ordem em que aparece (nome em minúsculas). */
+export function notebookParamMarks(sql: string): { name: string; start: number; end: number }[] {
+  const out: { name: string; start: number; end: number }[] = []
+  const n = sql.length
+  let i = 0
+  while (i < n) {
+    const ch = sql[i]
+    if (ch === "'") {
+      i++
+      while (i < n) {
+        if (sql[i] === "'") { if (sql[i + 1] === "'") { i += 2; continue } i++; break }
+        i++
+      }
+      continue
+    }
+    if (ch === '"') { i++; while (i < n && sql[i] !== '"') i++; i++; continue }
+    if (ch === '-' && sql[i + 1] === '-') { while (i < n && sql[i] !== '\n') i++; continue }
+    if (ch === '/' && sql[i + 1] === '*') { const e = sql.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; continue }
+    if (ch === ':') {
+      const prev = i > 0 ? sql[i - 1] : ' '
+      const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(sql.slice(i + 1, i + 61))
+      if (m && ANTES_DO_FILTRO.test(prev)) {
+        out.push({ name: m[0].toLowerCase(), start: i, end: i + 1 + m[0].length })
+        i += 1 + m[0].length
+        continue
+      }
+    }
+    i++
+  }
+  return out
+}
+
+/** Os filtros que um SQL usa, sem repetição, na ordem da 1ª aparição. */
+export function notebookParamsUsed(sql: string): string[] {
+  return [...new Set(notebookParamMarks(sql).map((m) => m.name))]
 }
 
 // Conjunto referenciável dentro de uma célula SQL. `alias` é como se escreve

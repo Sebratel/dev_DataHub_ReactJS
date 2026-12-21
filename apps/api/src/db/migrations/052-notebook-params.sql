@@ -1,0 +1,13 @@
+-- ─────────────────────────────────────────────────────────────────────────
+-- Filtros do notebook (pedido de 21/12/2026), como os widgets do Databricks.
+--
+-- No SQL da célula o valor variável é escrito `:nome`; a barra no topo do
+-- notebook tem um campo por filtro, e trocar o valor roda de novo as células
+-- que o usam. Quem só lê troca o plano, a cidade ou o período sem abrir o SQL.
+--
+-- Aqui fica só a DEFINIÇÃO: [{ name, label?, type: text|number|date,
+-- options?, optionsSql?, multiple?, default? }] (tipo NotebookParam do
+-- pacote shared). O valor escolhido vive na URL de quem está olhando, e vai
+-- separado do SQL para o motor (notebooks/params.ts).
+-- ─────────────────────────────────────────────────────────────────────────
+alter table notebooks add column params jsonb not null default '[]';

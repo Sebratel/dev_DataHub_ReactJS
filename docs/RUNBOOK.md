@@ -560,6 +560,20 @@ O pacote também instala notebooks de análise (SQL + Python), definidos em `pac
 - **Código Python.** Escreva em `String.raw`: um `"\n"` num `print` viraria quebra de linha real e o Python recusaria.
 - **Valor do contrato.** `prata_voalle_contratos.valor_mensal` é o valor **atual**, sem histórico. Uma ponte de receita feita com ele não mostra reajuste.
 
+### Filtros nos notebooks (desde 21/12/2026)
+
+Como os widgets do Databricks: no SQL, o valor que muda é escrito `:nome`. No topo do notebook aparece um campo por filtro, e trocar o valor roda de novo as células que usam esse filtro. Quem só lê troca o plano, a cidade ou o período sem abrir o SQL.
+
+- **Criar:** botão **Filtros** (ou **Editar filtros**). Cada filtro tem nome, rótulo, tipo (texto, número ou data) e valores: digitado, lista fixa ou lista vinda de uma consulta (a 1ª coluna vira a lista).
+- **Opção "Todos":** vazio vira NULL, então escreva `where (:plano is null or plano = :plano)`.
+- **Várias escolhas:** marque "Várias escolhas" e escreva `plano in (:planos)`.
+- **O valor fica na URL** (`?f.plano=TOP+500`): o link abre já filtrado, e cada pessoa olha o próprio recorte. No banco fica só a definição (`notebooks.params`, migration 052).
+- **Segurança:** o valor não entra no texto do SQL. O servidor troca `:nome` por `cast(? as tipo)` e manda o valor separado para o DuckDB (`modules/notebooks/params.ts`). Número e data são conferidos antes de rodar.
+- **Não confunde:** `x::int`, `lista[1:n]`, texto entre aspas e comentário não são filtro.
+- **Célula com filtro não materializa:** o conjunto se atualiza sozinho e não teria quem escolhesse o valor.
+- **IA:** o `create_notebook` cria os filtros (`params`) quando a análise tem recorte a trocar, e confere cada célula com o valor padrão antes de salvar. Filtro declarado e não usado, ou usado e não declarado, faz a IA corrigir antes de salvar.
+- **Teste:** `notebook_filtros.test.ts`.
+
 ## SQL do Postgres nos calculados, notebooks e modelos (desde 26/11/2026)
 
 A consulta copiada do Voalle roda como está. Antes de validar e executar, o SQL
