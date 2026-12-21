@@ -615,6 +615,9 @@ async function runSync(datasetId: string): Promise<string> {
   // Checkpoint de cancelamento (entre lotes).
   const checkCancel = () => { if (cancelRequested.has(datasetId)) throw new SyncCancelled() }
   runningDatasetId = datasetId
+  // Hoisted para fora do bloco incremental (QLD-05): a recarga completa com
+  // piso precisa dele depois, na hora de decidir o que preservar no lake.
+  let floor: string | null = null
 
   try {
     if (def.kind === 'http') {
@@ -643,7 +646,7 @@ async function runSync(datasetId: string): Promise<string> {
       // partir de 01/01/2025") ou RELATIVA ("últimos N dias"), esta resolvida
       // agora, a cada execução. A relativa é o que torna "tudo que foi criado
       // ou editado hoje" expressável sem alguém reeditar a data à mão.
-      const floor: string | null = ds.sync_since != null
+      floor = ds.sync_since != null
         ? String(ds.sync_since)
         : ds.sync_since_days != null
           ? timestampLocal(new Date(Date.now() - Number(ds.sync_since_days) * 86_400_000))
@@ -770,6 +773,39 @@ async function runSync(datasetId: string): Promise<string> {
       if (ds.incremental_key_2) {
         newWatermark2 = await keysetPass(String(ds.incremental_key_2), normalizaWatermark(newWatermark2))
       }
+
+      // Linha de chave vazia (criado_em E modified nulos, por exemplo): as duas
+      // passadas acima excluem "is not null" de propósito (keyset não avança
+      // sobre nulo), então o incremental NUNCA traz essa linha — nem na carga
+      // normal, nem numa recarga comum. Isso é correto fora da recarga completa
+      // (senão a linha reapareceria em todo lote, pois nulo não passa de cursor
+      // nenhum). Mas numa recarga completa (replaceParts) o lake é todo
+      // reescrito, então é o único momento seguro para também ler, uma vez só
+      // e por paginação OFFSET (não há cursor para ordenar), as linhas cuja(s)
+      // chave(s) estão vazias — sem isso elas ficam de fora do lake para
+      // sempre, mesmo depois de qualquer recarga.
+      if (replaceParts) {
+        const key2Col = ds.incremental_key_2
+          ? fields.find((f) => f.key === ds.incremental_key_2)?.source_column ?? ds.incremental_key_2
+          : null
+        const key1Col = fields.find((f) => f.key === ds.incremental_key)?.source_column ?? ds.incremental_key
+        const whereVazia = key2Col
+          ? `where ${q(String(key1Col))} is null and ${q(String(key2Col))} is null`
+          : `where ${q(String(key1Col))} is null`
+        let lidasChaveVazia = 0
+        for (let offset = 0; ; offset += batchSize) {
+          const sql = `select ${cols} from ${from} ${whereVazia} limit ${batchSize} offset ${offset}`
+          const { rows } = await querySource(String(ds.connection_id), sql)
+          for (const row of rows) await write(jsonLine(coerce(row)))
+          total += rows.length
+          lidasChaveVazia += rows.length
+          guardRunaway(lidasChaveVazia, 'chave vazia (recarga completa)')
+          checkCancel()
+          await reportProgress(run.id, total)
+          if (rows.length < batchSize) break
+          await sleep(batchPauseMs)
+        }
+      }
     } else {
       // Snapshot paginado. OFFSET SEM ORDER BY pode reler/pular linhas e, com
       // escritas concorrentes, NUNCA convergir — foi o que inflou para 77M e
@@ -874,7 +910,47 @@ async function runSync(datasetId: string): Promise<string> {
         descartaParte(parte)
         throw e
       }
-      if (replaceParts) clearParquet(dir, parte.final)
+      // QLD-05: com piso configurado, a recarga completa só RELÊ a fonte a
+      // partir do piso (de propósito — reler a fonte inteira toda vez que
+      // alguém aperta "Recarregar tudo" martelaria a fonte sem necessidade).
+      // Antes desta correção, `clearParquet` então apagava TODO o lake e
+      // ficava só com o que esta execução leu — o histórico anterior ao piso,
+      // que não veio de novo porque o piso não deixa, simplesmente sumia.
+      // Agora, antes de limpar, separamos das partes antigas só as linhas que
+      // esta execução NÃO relê de jeito nenhum (chave(s) incremental(is)
+      // abaixo do piso) e as preservamos num arquivo à parte — o resto
+      // (reseletor >= piso) já está coberto pela parte recém-escrita.
+      if (replaceParts && floor != null) {
+        const piso = floor // const local: `lit` fecha sobre ela, e o `let floor` não narrowa dentro do closure
+        const antigos = listParquet(dir).filter((f) => f !== parte.final)
+        const key1 = (fields as { key: string; type: string }[]).find((f) => f.key === ds.incremental_key)
+        if (antigos.length && key1) {
+          const key2 = ds.incremental_key_2
+            ? (fields as { key: string; type: string }[]).find((f) => f.key === ds.incremental_key_2)
+            : null
+          const lit = (t: string) => (t === 'date' ? `cast(${sqlit(piso)} as timestamp)` : `cast(${sqlit(piso)} as double)`)
+          const col1 = ident(key1.key)
+          const cond2 = key2 ? ` and (${ident(key2.key)} is null or ${ident(key2.key)} < ${lit(key2.type)})` : ''
+          const where = `${col1} < ${lit(key1.type)}${cond2}`
+          const preservado = partEmEscrita(dir, `${run.id}-piso`)
+          try {
+            const fonteAntiga = antigos.map((f) => sqlit(f.replace(/\\/g, '/'))).join(', ')
+            await duckQuery(
+              `copy (select * from read_parquet([${fonteAntiga}]) where ${where}) ` +
+              `to '${preservado.tmpDuck}' (format parquet, compression zstd)`,
+            )
+            concluiParte(preservado)
+            clearParquet(dir, [parte.final, preservado.final])
+          } catch (e) {
+            descartaParte(preservado)
+            throw e
+          }
+        } else {
+          clearParquet(dir, parte.final)
+        }
+      } else if (replaceParts) {
+        clearParquet(dir, parte.final)
+      }
 
       // UPSERT no lake. Sem isto, a linha reeditada CONVIVE com a versão antiga
       // (o incremental acrescenta uma parte e nada remove a anterior), e as duas

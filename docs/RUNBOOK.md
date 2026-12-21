@@ -329,12 +329,22 @@ Decisão D-QLD-3 do comitê (R4, 30/10/2026). Tela: **Operar › Saúde e qualid
   desde 12/2026, também é medida na conferência e somada em "identidade não é
   única". Corrija a regra do conjunto ou recarregue (master) e use "Conciliar
   agora" para confirmar.
-- **Recarregar ou mudar a regra?** O texto "Por que diverge" diz. Chave de
-  carga vazia e identidade repetida ou vazia **não se resolvem com recarga**:
-  a recarga segue as mesmas regras da carga (só avança sobre chave preenchida e
-  guarda uma linha por identidade). Nesses casos o diagnóstico diz a causa e o
-  que mudar na regra; só o que sobra de diferença recebe o diagnóstico de carga
-  (linha a mais, a menos ou alterada).
+- **Recarregar ou mudar a regra?** O texto "Por que diverge" diz. Desde
+  12/2026 a **recarga completa** (inclusive a 1ª carga de qualquer conjunto,
+  que também é completa) lê à parte, numa passada sem cursor, as linhas com a
+  chave de carga vazia e as traz de volta ao lake — a carga incremental do dia
+  a dia continua sem elas, pois o keyset só avança sobre chave preenchida.
+  Identidade repetida ou vazia **continua não se resolvendo com recarga**: a
+  compactação guarda uma linha por identidade de qualquer forma. Em ambos os
+  casos a tela de qualidade continua marcando o conjunto como divergente
+  mesmo depois da recarga trazer a linha de chave vazia: a conferência compara
+  por janela de data/sequência, e uma linha sem chave não tem onde entrar
+  nessa janela, nem na fonte nem no lake — é uma limitação de como a
+  conferência mede, não um sinal de que a linha ainda falta. Nesses casos o
+  diagnóstico diz a causa e o que mudar na regra para não depender da recarga
+  (uma chave sempre preenchida, ou uma identidade sempre preenchida e única);
+  só o que sobra de diferença recebe o diagnóstico de carga (linha a mais, a
+  menos ou alterada).
 - **Varredura de exclusões** (12/2026, `modules/sync/deleteSweep.ts`): para o
   registro apagado na fonte (QLD-06), cada conjunto pode ligar "Remover apagadas
   na fonte" na regra de atualização, com o intervalo mínimo em horas (0 =
@@ -355,13 +365,30 @@ Decisão D-QLD-3 do comitê (R4, 30/10/2026). Tela: **Operar › Saúde e qualid
   - a identidade é única na fonte e nenhuma linha fica fora por chave vazia;
   - não houve correção automática dele nos últimos 7 dias.
 
-  Ficam fora os conjuntos `manual`, os pausados, os que estão carregando
-  naquela hora e os **com piso de datas**. Nesses, a recarga respeita o piso e
-  substitui o lake, então apagaria o histórico anterior a ele (QLD-05, aberto). Se a recarga não resolveu, a conferência diz isso numa nota, e o
-  conjunto espera 7 dias (e alguém analisar) antes de nova tentativa. Na tela,
-  essas conferências aparecem como "correção automática". O log do servidor
-  diz quem entrou e quem ficou fora, com o motivo (`[qualidade] correção
-  automática: …`).
+  Ficam fora os conjuntos `manual`, os pausados e os que estão carregando
+  naquela hora. Conjunto **com piso de datas** ("só os últimos N dias" ou
+  "desde") entra normalmente desde 12/2026: antes, a recarga respeitava o piso
+  e substituía o lake inteiro, apagando o histórico anterior a ele (QLD-05);
+  agora a recarga preserva esse histórico (ver "Recarregar tudo" com piso,
+  abaixo), então o piso deixou de impedir a correção automática. Se a recarga
+  não resolveu, a conferência diz isso numa nota, e o conjunto espera 7 dias
+  (e alguém analisar) antes de nova tentativa. Na tela, essas conferências
+  aparecem como "correção automática". O log do servidor diz quem entrou e
+  quem ficou fora, com o motivo (`[qualidade] correção automática: …`).
+- **"Recarregar tudo" num conjunto com piso não apaga o histórico** (12/2026,
+  QLD-05, `modules/sync/ingest.ts`): um conjunto com piso de datas
+  (`sync_since`/`sync_since_days`) só relê da fonte as linhas dentro do piso
+  quando recarrega — é assim que o piso evita pesar na fonte. Antes disso, a
+  recarga completa trocava TODOS os arquivos parquet do lake pelos recém-lidos,
+  então o histórico anterior ao piso, que nunca foi relido, era apagado junto.
+  Agora, antes de trocar os arquivos, a recarga primeiro regrava à parte (em
+  parquet) as linhas antigas que a releitura não poderia ter trazido de volta —
+  as que ficam fora do piso pelas DUAS chaves incrementais, quando o conjunto
+  tem duas (uma linha criada antes do piso mas editada depois é pega pela
+  segunda chave, então não entra nesse arquivo preservado, evitando duplicar).
+  Datasets que antes ficavam de fora da recarga por terem piso
+  (`contract_assignment_activations`, `db_native_login`) podem ser recarregados
+  com segurança agora.
 
 **Verificações contínuas (D-QLD-2 A)** — sem consultar a fonte, estado em
 `dataset_checks`, alerta só na troca de estado (passou a falhar / voltou):

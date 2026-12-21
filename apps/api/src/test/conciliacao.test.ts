@@ -12,7 +12,7 @@ import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { as, db, shutdown, connectTestSource, fonteDb, publishSource, syncAndWait, waitFor } from './harness.js'
+import { as, db, shutdown, connectTestSource, fonteDb, publishSource, syncAndWait, waitFor, lakeCount } from './harness.js'
 
 let conn = ''
 // O nome do conjunto nasce no padrão (bronze_<fonte>_cadastro), não é o da tabela.
@@ -141,6 +141,10 @@ describe('Defeitos silenciosos que a conciliação acusa', () => {
     assert.equal(run.status, 'diverged')
     assert.deepEqual([run.sourceRows, run.lakeRows], [9, 10])
     assert.equal(run.diffDays[0]?.day, '2026-10-01')
+    // Identidade de uma coluna (id) e varredura ainda desligada: o diagnóstico
+    // sugere ligá-la, em vez de só explicar o problema.
+    assert.match(run.diagnosis, /já tem identidade de uma coluna \(id\)/)
+    assert.match(run.diagnosis, /ligar "Remover apagadas na fonte"/)
   })
 
   it('QLD-07: linha sem chave de criação nunca entra, e a conferência conta', async () => {
@@ -151,15 +155,31 @@ describe('Defeitos silenciosos que a conciliação acusa', () => {
       syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['id'],
     })
     const run = await reconcileAndWait(ds.id)
-    assert.equal(run.status, 'diverged', 'os dias batem, mas 4 linhas nunca chegam')
+    assert.equal(run.status, 'diverged', 'os dias batem, mas 4 linhas ficam fora da janela da conferência')
     assert.equal(run.lostRows, 4)
     assert.deepEqual(run.diffDays, [])
     // O diagnóstico diz a causa de verdade. Antes dizia "os dias ou a soma não
-    // batem" e mandava recarregar — e a recarga nunca traz essas linhas.
+    // batem" e mandava recarregar sem dizer que a recarga completa (como foi
+    // esta, a 1ª carga do conjunto) já lê essas linhas à parte — elas ficam no
+    // lake, só continuam fora da JANELA da conferência (que também as exclui
+    // na fonte, por não ter chave para situar no período).
     assert.match(run.diagnosis, /4 linha\(s\) da fonte têm criado_em vazio/)
-    assert.match(run.diagnosis, /recarregar não traz/)
+    assert.match(run.diagnosis, /recarga completa também lê essas linhas à parte/)
     assert.match(run.diagnosis, /Fora isso, total, dias e soma de controle batem/)
     assert.doesNotMatch(run.diagnosis, /Mesmo total de linhas/)
+  })
+
+  it('chave vazia: a recarga completa (1ª carga) traz as 4 linhas para o lake, mesmo ficando fora da janela da conferência', async () => {
+    await fonteDb.query(`create table fonte.sem_chave_lake as
+      select g as id, case when g <= 4 then null else timestamp '2026-10-02' + (g || ' minutes')::interval end as criado_em
+        from generate_series(1, 20) g`)
+    const ds = await publishSource(conn, 'sem_chave_lake', {
+      syncMode: 'incremental', incrementalKey: 'criado_em', dedupeKeys: ['id'],
+    })
+    // A 1ª carga de qualquer conjunto é recarga completa (sem watermark ainda),
+    // então já é o cenário que esta correção cobre.
+    await syncAndWait(ds.id)
+    assert.equal(await lakeCount(ds.slug), 20, 'as 4 linhas de chave vazia entraram junto com as 16 de chave preenchida')
   })
 
   it('cada divergência deixa um alerta registrado, mesmo sem canal cadastrado', async () => {
@@ -294,7 +314,7 @@ describe('Correção automática da madrugada (pedido de 26/11/2026)', () => {
   const agora = new Date('2026-11-27T01:00:00')
   const cand = (slug: string, rowCount: number, extra: Record<string, unknown> = {}) => ({
     id: slug, slug, official: false, rowCount, lastRunAt: new Date('2026-11-20T06:00:00'),
-    lastAutofixAt: null, dupIdentity: 0, lostRows: 0, running: false, hasFloor: false, ...extra,
+    lastAutofixAt: null, dupIdentity: 0, lostRows: 0, running: false, ...extra,
   }) as import('../modules/quality/autofix.js').AutofixCandidate
 
   it('cota por faixa (3 pequenos, 2 médios, 1 grande), do menor para o maior, oficiais primeiro', async () => {
@@ -318,15 +338,20 @@ describe('Correção automática da madrugada (pedido de 26/11/2026)', () => {
       cand('semana', 10, { lastAutofixAt: new Date('2026-11-24T01:00:00') }),
       cand('antiga', 10, { lastAutofixAt: new Date('2026-11-10T01:00:00') }),
       cand('rodando', 10, { running: true }),
-      cand('piso', 10, { hasFloor: true }),
     ], regras, { small: 3, medium: 2, large: 1 }, agora)
     assert.deepEqual(c.chosen.map((x) => x.candidate.slug), ['antiga'], 'tentativa de mais de 7 dias volta a valer')
     const motivo = Object.fromEntries(c.skipped.map((x) => [x.slug, x.reason]))
-    assert.match(motivo.piso, /histórico/, 'QLD-05: a recarga com piso apagaria o histórico')
     assert.match(motivo.ident, /identidade repetida/)
     assert.match(motivo.vazia, /chave vazia/)
     assert.match(motivo.semana, /7 dias/)
     assert.match(motivo.rodando, /carregando/)
+  })
+
+  it('QLD-05: conjunto com piso entra na escolha normalmente (a recarga já preserva o histórico)', async () => {
+    const { chooseAutofix } = await import('../modules/quality/autofix.js')
+    const c = chooseAutofix([cand('piso', 10)], regras, { small: 3, medium: 2, large: 1 }, agora)
+    assert.deepEqual(c.chosen.map((x) => x.candidate.slug), ['piso'])
+    assert.deepEqual(c.skipped, [])
   })
 
   it('recarrega e confere os divergentes: o apagado na fonte volta a bater; o que a recarga não conserta diz por quê', async () => {
@@ -340,7 +365,8 @@ describe('Correção automática da madrugada (pedido de 26/11/2026)', () => {
     await fonteDb.query('delete from fonte.autofix_del where id in (4, 5)')
     assert.equal((await reconcileAndWait(ds.id)).status, 'diverged', 'o apagado na fonte precisa divergir antes')
 
-    // O mesmo defeito num conjunto com piso: a recarga cortaria o histórico (QLD-05).
+    // O mesmo defeito num conjunto com piso: desde 12/2026 a recarga preserva o
+    // histórico anterior ao piso (QLD-05), então este conjunto também entra.
     await fonteDb.query(`create table fonte.autofix_piso as
       select g as id, timestamp '2026-10-07' + (g || ' minutes')::interval as criado_em from generate_series(1, 8) g`)
     const piso = await publishSource(conn, 'autofix_piso', {
@@ -351,16 +377,14 @@ describe('Correção automática da madrugada (pedido de 26/11/2026)', () => {
     assert.equal((await reconcileAndWait(piso.id)).status, 'diverged')
 
     const pedidos = await runNightlyAutofix(new Date())
-    // Divergentes deste arquivo, todos pequenos: autofix_del e o do QLD-06
-    // entram; ficam fora o do QLD-07 (chave vazia: a recarga não o conserta) e
-    // o com piso. O do QLD-01 não diverge mais.
+    // Divergentes deste arquivo, todos pequenos: autofix_del, o do QLD-06 e o
+    // com piso entram; só fica fora o do QLD-07 (chave vazia: a recarga não o
+    // conserta). O do QLD-01 não diverge mais.
     const slugDe = async (tabela: string) =>
       String((await db.query(`select slug from datasets where object_name = $1`, [tabela])).rows[0].slug)
     assert.deepEqual([...pedidos].sort(),
-      [await slugDe('autofix_del'), await slugDe('clientes_del')].sort())
+      [await slugDe('autofix_del'), await slugDe('clientes_del'), await slugDe('autofix_piso')].sort())
     assert.deepEqual(await runNightlyAutofix(new Date()), [], 'a mesma noite não pode corrigir duas vezes')
-    assert.equal((await db.query(
-      `select 1 from reconcile_runs where dataset_id = $1 and trigger = 'autofix'`, [piso.id])).rowCount, 0)
 
     const fimDe = async (tabela: string) => {
       const run = await waitFor(async () => (await db.query(
@@ -374,6 +398,7 @@ describe('Correção automática da madrugada (pedido de 26/11/2026)', () => {
     assert.deepEqual([Number(del.source_rows), Number(del.lake_rows)], [10, 10])
     assert.equal(del.requested_by, 'correção automática')
     assert.equal((await fimDe('clientes_del')).status, 'match')
+    assert.equal((await fimDe('autofix_piso')).status, 'match')
 
     // Recarga que não conserta: a conferência avisa. Nenhum defeito conhecido
     // passa mais pelo filtro da correção automática sem ser consertado pela

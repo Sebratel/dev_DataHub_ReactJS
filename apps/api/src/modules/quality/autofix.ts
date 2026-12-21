@@ -16,13 +16,15 @@
 //   • modo incremental — o snapshot já relê tudo a cada carga;
 //   • a identidade é única na fonte (com identidade repetida a compactação
 //     guarda uma por identidade e continuaria divergindo) e nenhuma linha da
-//     fonte fica fora por chave vazia (essas nunca entram, nem na recarga);
+//     fonte fica fora por chave vazia (essas nunca entram na JANELA da
+//     conferência, mesmo que a recarga já as traga para o lake desde 12/2026);
 //   • não houve correção automática do mesmo conjunto nos últimos 7 dias: se a
 //     recarga não resolveu, o defeito não é de carga e repetir toda noite só
 //     relê a fonte para chegar ao mesmo lugar. Fica para alguém analisar.
-// E fica fora o conjunto com PISO ("só os últimos N dias" ou "desde"): a
-// recarga respeita o piso e substitui o lake, então o histórico acumulado
-// antes dele seria apagado sem ninguém pedir (QLD-05, ainda aberto).
+// Conjunto com PISO ("só os últimos N dias" ou "desde") entra desde 12/2026:
+// antes, a recarga respeitava o piso e substituía o lake inteiro, apagando o
+// histórico anterior a ele (QLD-05); agora a recarga preserva esse histórico
+// (modules/sync/ingest.ts), então o piso deixou de ser um motivo para excluir.
 // ─────────────────────────────────────────────────────────────────────────
 import type { ReconcileBand } from '@datahub/shared'
 import { db, isDbAvailable } from '../../db/pool.js'
@@ -48,8 +50,6 @@ export interface AutofixCandidate {
   lostRows: number | null
   /** Carregando agora: zerar o watermark seria desfeito no fim desta carga. */
   running: boolean
-  /** Tem piso (sync_since ou sync_since_days): a recarga cortaria o histórico. */
-  hasFloor: boolean
 }
 
 export interface AutofixChoice {
@@ -70,10 +70,6 @@ export function chooseAutofix(
   const skipped: AutofixChoice['skipped'] = []
   const limite = now.getTime() - AUTOFIX_COOLDOWN_DAYS * 86_400_000
   const aptos = candidates.filter((c) => {
-    if (c.hasFloor) {
-      skipped.push({ slug: c.slug, reason: 'tem piso de datas: a recarga apagaria o histórico anterior a ele' })
-      return false
-    }
     if ((c.dupIdentity ?? 0) > 0) {
       skipped.push({ slug: c.slug, reason: 'identidade repetida na fonte: a recarga não resolve' })
       return false
@@ -114,7 +110,6 @@ async function loadCandidates(): Promise<AutofixCandidate[]> {
   // de propósito) ou pausado (a carga só repetiria o erro).
   const rows = (await db.query(
     `select d.id, d.slug, d.kind, d.sync_mode, d.connection_id, d.incremental_key, d.row_count, d.official,
-            d.sync_since, d.sync_since_days,
             (select coalesce(json_agg(json_build_object('key', f.key, 'sourceColumn', f.source_column, 'type', f.type)), '[]')
                from dataset_fields f where f.dataset_id = d.id) as fields,
             (select r.id from reconcile_runs r where r.dataset_id = d.id order by r.created_at desc limit 1) as last_run_id,
@@ -151,7 +146,6 @@ async function loadCandidates(): Promise<AutofixCandidate[]> {
       dupIdentity: run.dup_identity == null ? null : Number(run.dup_identity),
       lostRows: run.lost_rows == null ? null : Number(run.lost_rows),
       running: rodando === String(r.id),
-      hasFloor: r.sync_since != null || r.sync_since_days != null,
     })
   }
   return out

@@ -255,6 +255,15 @@ console.log('\n── diagnóstico da divergência ──')
   })
   check('lake a mais sem repetidas: apagadas na fonte, recarga resolve',
     /apagadas/.test(d({ lakeRows: 455 })) && /recarga completa/.test(d({ lakeRows: 455 })) && d({ lakeRows: 455 }).includes('355'))
+  // QLD-06: quando a varredura de exclusões atende os requisitos deste
+  // conjunto e ainda está desligada, o diagnóstico sugere ligá-la, em vez de
+  // só explicar o problema e mandar depender da recarga toda vez.
+  check('lake a mais, varredura elegível e desligada: sugere ligar',
+    /ligar "Remover apagadas na fonte"/.test(d({ lakeRows: 455, sweepEligible: true, sweepOn: false, identityBy: 'id' })))
+  check('lake a mais, varredura já ligada: não repete a sugestão',
+    !/ligar "Remover apagadas na fonte"/.test(d({ lakeRows: 455, sweepEligible: true, sweepOn: true })))
+  check('lake a mais, varredura inelegível (ex.: identidade de várias colunas): não sugere',
+    !/ligar "Remover apagadas na fonte"/.test(d({ lakeRows: 455, sweepEligible: false, sweepOn: false })))
   check('lake a mais POR repetidas: diz quantas e por qual chave',
     d({ lakeRows: 110, lakeDup: 10 }).includes('10 linha(s) repetida(s) (mesmo id)'))
   check('repetidas sem identidade: manda definir a identidade (senão volta)',
@@ -269,7 +278,8 @@ console.log('\n── diagnóstico da divergência ──')
   const soVazia = d({ lostRows: 147_963, lostKeys: 'created_at', otherwiseMatch: true })
   check('chave vazia com o resto batendo: diz a causa, não "os dias ou a soma não batem"',
     /147\.963 linha\(s\) da fonte têm created_at vazio/.test(soVazia) && !/Mesmo total/.test(soVazia), soVazia)
-  check('chave vazia: avisa que a recarga não traz', /recarregar não traz/.test(soVazia) && !/recarga completa corrige/.test(soVazia))
+  check('chave vazia: avisa que a recarga completa traz, mas a janela da conferência não conta',
+    /recarga completa também lê essas linhas à parte/.test(soVazia) && !/recarga completa corrige/.test(soVazia))
   check('chave vazia: diz que o resto bate', /Fora isso, total, dias e soma de controle batem/.test(soVazia))
   const identVazia = d({ lakeRows: 538, sourceRows: 1000, emptyIdentityLoss: 462, identityBy: 'contracted_service_id' })
   check('identidade vazia explica tudo o que falta: não manda recarregar',
