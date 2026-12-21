@@ -24,6 +24,8 @@ import { canExport, publishBlocked, PUBLICAR_SO_ADMIN, type AccessUser } from '.
 import { recordUsage } from '../../core/usage.js'
 import { recordSqlVersion } from '../transform/versions.js'
 import { novoNome } from '../catalog/naming.js'
+import { notebookParamsUsed } from '@datahub/shared'
+import { aplicaParametros, bindsDoCorpo, conferePlaceholders, validaDefinicoes } from './params.js'
 
 export const notebooksRouter = Router()
 
@@ -170,12 +172,13 @@ notebooksRouter.post('/', ...authed, async (req, res) => {
 
     const visibility = req.body?.visibility === 'tenant' ? 'tenant' : 'private'
     if (publishBlocked(req.user!, null, visibility)) return res.status(403).json({ error: PUBLICAR_SO_ADMIN })
+    const params = validaDefinicoes(req.body?.params)
 
     const row = (await db.query(
-      `insert into notebooks (tenant_id, slug, name, description, cells, visibility, owner_email)
-       values ($1,$2,$3,$4,$5,$6,$7) returning *`,
+      `insert into notebooks (tenant_id, slug, name, description, cells, params, visibility, owner_email)
+       values ($1,$2,$3,$4,$5,$6,$7,$8) returning *`,
       [tenant.id, slug, name, String(req.body?.description ?? ''), JSON.stringify(cells),
-       visibility, req.user!.email],
+       JSON.stringify(params), visibility, req.user!.email],
     )).rows[0]
     await audit(req, 'notebooks.create', { type: 'notebook', id: slug })
     res.status(201).json({ notebook: row })
@@ -195,6 +198,10 @@ notebooksRouter.put('/:slug', ...authed, async (req, res) => {
     return res.status(403).json({ error: 'Você tem acesso de leitura a este notebook.' })
   }
   const { name, description, cells, visibility } = req.body ?? {}
+  let params: string | null = null
+  try {
+    if (req.body?.params !== undefined) params = JSON.stringify(validaDefinicoes(req.body.params))
+  } catch (e) { return fail(res, e) }
   const novaVis = visibility === 'tenant' || visibility === 'private' ? String(visibility) : null
   // O salvamento automático manda a visibilidade em toda gravação; só a
   // MUDANÇA é decisão de acesso. Ela é do dono (como o compartilhamento) e,
@@ -213,10 +220,11 @@ notebooksRouter.put('/:slug', ...authed, async (req, res) => {
          description = coalesce($3, description),
          cells = coalesce($4::jsonb, cells),
          visibility = coalesce($5, visibility),
+         params = coalesce($6::jsonb, params),
          updated_at = now()
        where id = $1 returning *`,
       [nb.id, name ?? null, description ?? null,
-       cells ? JSON.stringify(cells) : null, novaVis],
+       cells ? JSON.stringify(cells) : null, novaVis, params],
     )).rows[0]
     if (mudaVis) {
       await audit(req, 'notebooks.visibility', { type: 'notebook', id: nb.slug }, { from: nb.visibility, to: novaVis })
@@ -351,11 +359,18 @@ notebooksRouter.delete('/:slug/shares', ...authed, async (req, res) => {
 // Mesma preparação para executar e para exportar: permissão de leitura sobre o
 // SQL que chegou agora e a compilação COM máscara e sem colunas ocultas
 // (SEG-02) — ver compileNotebookSql.
-async function prepararCelula(user: AccessUser, sql: string) {
+//
+// Filtros (`:nome`) são trocados ANTES de tudo, por `cast(? as tipo)`: a
+// validação pela árvore confere o SQL que de fato roda, e os valores seguem
+// separados, em `values` (notebooks/params.ts).
+async function prepararCelula(user: AccessUser, original: string, rawParams: unknown) {
+  const { sql, values } = aplicaParametros(original, bindsDoCorpo(rawParams))
   validateTransformSql(sql)
   await assertReferencesAllowed(user.tenant, sql, user)
   const refs = await lakeRefs(user.tenant, { user })
-  return compileNotebookSql(sql, refs, { admin: user.roles.includes('admin') })
+  const compilado = await compileNotebookSql(sql, refs, { admin: user.roles.includes('admin') })
+  conferePlaceholders(compilado.sql, values)
+  return { ...compilado, values }
 }
 
 // Uso (MON-01): cada conjunto citado pela célula conta como usado "por
@@ -388,13 +403,13 @@ notebooksRouter.post('/run', ...authed, async (req, res) => {
   const started = Date.now()
 
   try {
-    const { sql: wrapped, datasets } = await prepararCelula(req.user!, sql)
+    const { sql: wrapped, datasets, values } = await prepararCelula(req.user!, sql, req.body?.params)
 
     // Pede uma linha a mais que o limite: é assim que dá para dizer "há mais"
     // com honestidade, sem contar o total (que custaria uma segunda varredura).
     const result = await duckQuery(
       `select * from (${wrapped}) as __nb limit ${limit + 1}`,
-      [],
+      values,
       { timeoutMs: config.duck.queryTimeoutMs, adhoc: true },
     )
     await usoDaCelula(req, datasets)
@@ -426,7 +441,7 @@ notebooksRouter.post('/export', ...authed, async (req, res) => {
   const limit = Math.min(Math.max(1, Number(req.body?.limit) || 500), MAX_CELL_ROWS)
 
   try {
-    const { sql: wrapped, datasets } = await prepararCelula(req.user!, sql)
+    const { sql: wrapped, datasets, values } = await prepararCelula(req.user!, sql, req.body?.params)
     const negados: string[] = []
     for (const d of datasets) if (!(await canExport(req.user!, String(d.id)))) negados.push(d.slug)
     if (negados.length) {
@@ -438,7 +453,7 @@ notebooksRouter.post('/export', ...authed, async (req, res) => {
 
     const result = await duckQuery(
       `select * from (${wrapped}) as __nb limit ${limit}`,
-      [],
+      values,
       { timeoutMs: config.duck.queryTimeoutMs, adhoc: true },
     )
     const esc = (v: unknown) => {
@@ -466,6 +481,14 @@ notebooksRouter.post('/materialize', requireAuth({ role: 'editor' }), requireDb,
   const sql = String(req.body?.sql ?? '').trim()
   const name = String(req.body?.name ?? '').trim()
   if (!sql || !name) return res.status(400).json({ error: 'Informe o nome e o SQL.' })
+  // O conjunto se atualiza sozinho, sem ninguém para escolher o filtro.
+  const filtros = notebookParamsUsed(sql)
+  if (filtros.length) {
+    return res.status(400).json({
+      error: `Esta célula usa filtro (${filtros.map((f) => ':' + f).join(', ')}). ` +
+        'Para virar conjunto, troque o filtro por um valor fixo ou tire a condição do SQL.',
+    })
+  }
 
   try {
     validateTransformSql(sql)

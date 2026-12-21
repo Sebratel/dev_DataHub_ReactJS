@@ -9,16 +9,17 @@
 //     dúvida.
 //  3. "Materializar" é o botão que diferencia isto de um cliente SQL: leva a
 //     exploração para dentro da governança (linhagem, permissão, atualização).
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link, useParams, useNavigate } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Play, Plus, Trash2, ArrowLeft, Loader2, AlertTriangle, Database,
   Boxes, ChevronDown, ChevronRight, Type, Table2, Check, Lock, Users, Download,
-  Braces, Square, Share2, Trash, FastForward, Minimize2, Maximize2,
+  Braces, Square, Share2, Trash, FastForward, Minimize2, Maximize2, Filter,
 } from 'lucide-react'
 import type {
-  Notebook, NotebookCell, NotebookCatalogEntry, NotebookRunResult,
+  Notebook, NotebookCell, NotebookCatalogEntry, NotebookRunResult, NotebookParam, NotebookParamBinding,
 } from '@datahub/shared'
+import { notebookParamsUsed } from '@datahub/shared'
 import { api, apiBlob, ApiError } from '@/lib/api'
 import { useConfirm } from '@/components/Dialogs'
 import { useAuthStore } from '@/store/authStore'
@@ -29,6 +30,7 @@ import ShareNotebookDialog from './ShareNotebookDialog'
 import SqlEditor from './SqlEditor'
 import Markdown from './markdown'
 import { usePython, type PythonResult } from './usePython'
+import { NotebookFilterBar, FiltersDialog, novoFiltro, type FilterValue } from './NotebookFilters'
 
 interface CellState {
   running: boolean
@@ -73,6 +75,69 @@ export default function NotebookPage() {
   const python = usePython()
   const abortAll = useRef<AbortController | null>(null)
 
+  // ── Filtros (:nome no SQL) ─────────────────────────────────────────────
+  // O valor escolhido mora na URL (?f.plano=…): o link já abre filtrado e
+  // cada pessoa olha o próprio recorte. Sem a chave na URL, vale o padrão.
+  const [search, setSearch] = useSearchParams()
+  const [editingFilters, setEditingFilters] = useState<NotebookParam[] | null>(null)
+  const [filterOptions, setFilterOptions] = useState<Record<string, string[] | null>>({})
+  const [filterOptionsError, setFilterOptionsError] = useState<Record<string, string>>({})
+  const params = useMemo(() => nb?.params ?? [], [nb?.params])
+
+  const filterValues = useMemo(() => {
+    const out: Record<string, FilterValue> = {}
+    for (const p of params) {
+      const k = `f.${p.name}`
+      if (search.has(k)) {
+        const all = search.getAll(k)
+        out[p.name] = p.multiple ? all.filter(Boolean) : all[0] ?? ''
+      } else {
+        out[p.name] = p.default ?? (p.multiple ? [] : '')
+      }
+    }
+    return out
+  }, [params, search])
+
+  const bindsOf = useCallback((vals: Record<string, FilterValue>) => Object.fromEntries(params.map((p) => [
+    p.name,
+    { type: p.type, multiple: !!p.multiple, value: vals[p.name] ?? null } satisfies NotebookParamBinding,
+  ])), [params])
+
+  // Ref com os valores correntes: a troca de filtro roda as células na mesma
+  // hora, antes de o React redesenhar com a URL nova.
+  const binds = useRef<Record<string, NotebookParamBinding>>({})
+  binds.current = bindsOf(filterValues)
+
+  // Escolhas das listas: as fixas vêm prontas; as de consulta rodam uma vez
+  // (e de novo se a consulta mudar), com a mesma permissão de uma célula.
+  const optionsKey = JSON.stringify(params.map((p) => [p.name, p.options ?? null, p.optionsSql ?? null]))
+  useEffect(() => {
+    let alive = true
+    const fixas: Record<string, string[] | null> = {}
+    for (const p of params) {
+      if (p.optionsSql) fixas[p.name] = null
+      else if (p.options?.length) fixas[p.name] = p.options
+    }
+    setFilterOptions(fixas)
+    setFilterOptionsError({})
+    for (const p of params) {
+      if (!p.optionsSql) continue
+      api<NotebookRunResult>('/api/v1/notebooks/run', {
+        method: 'POST',
+        body: JSON.stringify({ sql: p.optionsSql, limit: 1000, notebook: slug, params: binds.current }),
+      })
+        .then((r) => {
+          if (!alive) return
+          const col = r.columns[0]
+          const vals = [...new Set(r.rows.map((row) => row[col]).filter((v) => v !== null && v !== undefined && v !== '').map(String))]
+          setFilterOptions((o) => ({ ...o, [p.name]: vals }))
+        })
+        .catch((e) => { if (alive) setFilterOptionsError((o) => ({ ...o, [p.name]: (e as ApiError).message })) })
+    }
+    return () => { alive = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [optionsKey, slug])
+
   const saveTimer = useRef<ReturnType<typeof setTimeout>>()
   // Ref com o valor corrente: o debounce dispara depois, e ler o estado
   // capturado no closure salvaria uma versão velha.
@@ -109,7 +174,10 @@ export default function NotebookPage() {
       if (!cur) return
       void api(`/api/v1/notebooks/${slug}`, {
         method: 'PUT',
-        body: JSON.stringify({ name: cur.name, description: cur.description, cells: cur.cells, visibility: cur.visibility }),
+        body: JSON.stringify({
+          name: cur.name, description: cur.description, cells: cur.cells, visibility: cur.visibility,
+          params: cur.params ?? [],
+        }),
       }).then(() => setSaveState('saved')).catch(() => setSaveState('error'))
     }, 900)
   }, [slug, canEdit])
@@ -184,7 +252,7 @@ export default function NotebookPage() {
     try {
       const r = await api<NotebookRunResult>('/api/v1/notebooks/run', {
         method: 'POST',
-        body: JSON.stringify({ sql: cell.source, limit: 500, notebook: slug }),
+        body: JSON.stringify({ sql: cell.source, limit: 500, notebook: slug, params: binds.current }),
         signal,
       })
       setState((s) => ({ ...s, [cell.id]: { running: false, result: r, error: null } }))
@@ -291,6 +359,23 @@ export default function NotebookPage() {
     setRunAllError('Execução interrompida.')
   }
 
+  // Troca de filtro: grava na URL e roda de novo as células SQL que o citam.
+  // Python que lê o df delas fica como está — a pessoa roda quando quiser.
+  function changeFilter(name: string, v: FilterValue) {
+    if (!nb) return
+    const next = new URLSearchParams(search)
+    next.delete(`f.${name}`)
+    if (Array.isArray(v)) {
+      if (!v.length) next.append(`f.${name}`, '')
+      for (const x of v) next.append(`f.${name}`, x)
+    } else next.set(`f.${name}`, v)
+    setSearch(next, { replace: true })
+    binds.current = bindsOf({ ...filterValues, [name]: v })
+    for (const c of nb.cells) {
+      if (c.kind === 'sql' && c.source.trim() && notebookParamsUsed(c.source).includes(name)) void run(c)
+    }
+  }
+
   async function materialize(cell: NotebookCell) {
     const name = window.prompt('Nome do conjunto a criar a partir desta célula:')
     if (!name?.trim()) return
@@ -320,7 +405,7 @@ export default function NotebookPage() {
     try {
       const blob = await apiBlob('/api/v1/notebooks/export', {
         method: 'POST',
-        body: JSON.stringify({ sql: cell.source, limit: 500, notebook: slug }),
+        body: JSON.stringify({ sql: cell.source, limit: 500, notebook: slug, params: binds.current }),
       })
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
@@ -347,6 +432,9 @@ export default function NotebookPage() {
       </div>
     )
   }
+
+  const usedNames = [...new Set(nb.cells.filter((c) => c.kind === 'sql').flatMap((c) => notebookParamsUsed(c.source)))]
+  const missingFilters = usedNames.filter((n) => !params.some((p) => p.name === n))
 
   async function removeNotebook() {
     if (!nb) return
@@ -417,6 +505,15 @@ export default function NotebookPage() {
                 : <><Minimize2 size={11} /> Recolher</>}
             </button>
           )}
+          {canEdit && !params.length && (
+            <button
+              onClick={() => setEditingFilters(missingFilters.length ? missingFilters.map((n) => novoFiltro(n)) : [novoFiltro()])}
+              title="Campos no topo para trocar valores do SQL (:nome) sem editar a consulta"
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-[11.5px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 dark:border-zinc-700 dark:text-zinc-300"
+            >
+              <Filter size={12} /> Filtros
+            </button>
+          )}
           {saveState === 'saving' && <span className="flex items-center gap-1 text-[10.5px] text-zinc-400"><Loader2 size={10} className="animate-spin" /> salvando</span>}
           {saveState === 'saved' && <span className="flex items-center gap-1 text-[10.5px] text-zinc-400"><Check size={10} /> salvo</span>}
           {saveState === 'error' && <Pill tone="crit">falha ao salvar</Pill>}
@@ -467,6 +564,26 @@ export default function NotebookPage() {
           slug={slug}
           onClose={() => setSharing(false)}
           onVisibility={(v) => setNb((cur) => (cur ? { ...cur, visibility: v } : cur))}
+        />
+      )}
+
+      <NotebookFilterBar
+        params={params}
+        values={filterValues}
+        options={filterOptions}
+        optionsError={filterOptionsError}
+        missing={missingFilters}
+        canEdit={canEdit}
+        onChange={changeFilter}
+        onEdit={() => setEditingFilters(params)}
+        onCreate={(n) => setEditingFilters([...params, novoFiltro(n)])}
+      />
+      {editingFilters && (
+        <FiltersDialog
+          params={editingFilters}
+          usedNames={usedNames}
+          onClose={() => setEditingFilters(null)}
+          onSave={(p) => { update({ params: p }); setEditingFilters(null) }}
         />
       )}
 
@@ -538,7 +655,11 @@ export default function NotebookPage() {
                         </button>
                       )}
                       {canEdit && st?.result && (
-                        <button onClick={() => void materialize(cell)} disabled={materializing === cell.id}
+                        <button onClick={() => void materialize(cell)}
+                          disabled={materializing === cell.id || notebookParamsUsed(cell.source).length > 0}
+                          title={notebookParamsUsed(cell.source).length
+                            ? 'Célula com filtro não vira conjunto: o conjunto se atualiza sozinho, sem ninguém para escolher o valor'
+                            : 'Transformar o resultado em conjunto do catálogo'}
                           className="flex items-center gap-1 rounded-lg border border-zinc-200 px-2 py-1 text-[10.5px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300">
                           {materializing === cell.id ? <Loader2 size={11} className="animate-spin" /> : <Boxes size={11} />}
                           Materializar
