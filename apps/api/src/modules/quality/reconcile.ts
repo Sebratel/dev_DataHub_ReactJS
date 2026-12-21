@@ -26,6 +26,7 @@ import { duckQuery } from '../query/duck.js'
 import { enqueueSync, setAfterSync, normalizaWatermark, type SyncOutcome } from '../sync/ingest.js'
 import { notify } from '../alerts/notify.js'
 import { postLoadChecks } from './checks.js'
+import { sweepIneligible } from '../sync/deleteSweep.js'
 import {
   planReconcile, ineligibleReason, bandOf, quoteFor, AUTOFIX_COOLDOWN_DAYS, sourceCountSql, sourceLostSql, sourceDupIdentitySql, sourceEmptyIdentitySql, emptyIdentityLoss, lakeCountSql,
   lakeDupSql, diagnose, toBucket, compareBuckets, isMatch, sameSum, timestampLocal,
@@ -260,6 +261,8 @@ export async function runReconcile(runId: string): Promise<void> {
         lostRows, lostKeys: plan.lostCheck?.map((x) => x.key).join(' e ') ?? null,
         dupIdentity, emptyIdentityLoss: emptyLoss, identityBy: nomesIdent || null,
         otherwiseMatch: c.sourceRows === c.lakeRows && sameSum(c.sourceSum, c.lakeSum) && c.diverged.length === 0,
+        sweepEligible: sweepIneligible(ds.plan.syncMode, ds.plan.dedupeKeys, ds.plan.fields) === null,
+        sweepOn: Number(ds.row.delete_sweep_hours ?? 0) > 0,
       })
       // A recarga completa da madrugada não resolveu: o defeito não é de
       // carga. Quem abre a linha precisa saber que tentar de novo não adianta.
