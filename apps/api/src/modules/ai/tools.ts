@@ -30,7 +30,7 @@ import { embedQuery, toVectorLiteral, embeddingsEnabled } from './embeddings.js'
 import { conhecimentoDaTabela, conhecimentoDoPacote } from './knowledge.js'
 import { perfilDoConjunto, chavePerfil } from './profile.js'
 import type { AiToolDef } from './provider.js'
-import { aplicaParametros, bindsPadrao, validaDefinicoes } from '../notebooks/params.js'
+import { aplicaParametros, bindsPadrao, conferePlaceholders, validaDefinicoes } from '../notebooks/params.js'
 
 export const AI_TOOLS: AiToolDef[] = [
   {
@@ -615,7 +615,9 @@ async function prepararSqlDaIa(
   validateTransformSql(sql)
   await assertReferencesAllowed(user.tenant, sql, user)
   const refs = await lakeRefs(user.tenant, { user })
-  return { refs, values, ...(await compileNotebookSql(sql, refs, { admin })) }
+  const compilado = await compileNotebookSql(sql, refs, { admin })
+  conferePlaceholders(compilado.sql, values)
+  return { refs, values, ...compilado }
 }
 
 // Texto longo numa célula só gasta a leitura do modelo; o começo basta.

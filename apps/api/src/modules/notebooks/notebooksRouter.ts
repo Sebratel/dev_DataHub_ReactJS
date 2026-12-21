@@ -25,7 +25,7 @@ import { recordUsage } from '../../core/usage.js'
 import { recordSqlVersion } from '../transform/versions.js'
 import { novoNome } from '../catalog/naming.js'
 import { notebookParamsUsed } from '@datahub/shared'
-import { aplicaParametros, bindsDoCorpo, validaDefinicoes } from './params.js'
+import { aplicaParametros, bindsDoCorpo, conferePlaceholders, validaDefinicoes } from './params.js'
 
 export const notebooksRouter = Router()
 
@@ -368,7 +368,9 @@ async function prepararCelula(user: AccessUser, original: string, rawParams: unk
   validateTransformSql(sql)
   await assertReferencesAllowed(user.tenant, sql, user)
   const refs = await lakeRefs(user.tenant, { user })
-  return { ...(await compileNotebookSql(sql, refs, { admin: user.roles.includes('admin') })), values }
+  const compilado = await compileNotebookSql(sql, refs, { admin: user.roles.includes('admin') })
+  conferePlaceholders(compilado.sql, values)
+  return { ...compilado, values }
 }
 
 // Uso (MON-01): cada conjunto citado pela célula conta como usado "por

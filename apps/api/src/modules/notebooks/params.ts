@@ -9,6 +9,12 @@
 // O `cast` explícito é necessário: o DuckDB não converte VARCHAR sozinho
 // numa comparação com data ou número, e o navegador manda tudo como texto.
 //
+// Texto é `cast(? as string)`, NÃO `as varchar`: o tradutor do Postgres
+// (pgCompat) reescreve `cast(x as varchar)` num CASE que repete o x três
+// vezes, e cada `?` virava três — a contagem de valores deixava de bater
+// (CI de 21/12). `string` é sinônimo de varchar no DuckDB e passa intacto.
+// conferePlaceholders() segura a próxima reescrita do mesmo tipo.
+//
 // Valor vazio vira NULL do tipo certo. É o que permite o "todos":
 //   where (:plano is null or plano = :plano)
 // ─────────────────────────────────────────────────────────────────────────
@@ -17,7 +23,7 @@ import {
   type NotebookParam, type NotebookParamBinding, type NotebookParamType,
 } from '@datahub/shared'
 
-const TIPOS: Record<NotebookParamType, string> = { text: 'varchar', number: 'double', date: 'date' }
+const TIPOS: Record<NotebookParamType, string> = { text: 'string', number: 'double', date: 'date' }
 const MAX_TEXTO = 500
 const MAX_ESCOLHAS = 500
 
@@ -79,6 +85,38 @@ export function aplicaParametros(
   }
   out += sql.slice(pos)
   return { sql: out, values }
+}
+
+/**
+ * Quantos `?` o SQL FINAL tem fora de texto e comentário. Tem que ser igual ao
+ * número de valores: se alguma etapa entre aplicaParametros e o motor
+ * duplicar ou engolir um `?`, o erro sai aqui, dizendo o que houve, e não como
+ * "Values were not provided" do DuckDB.
+ */
+export function conferePlaceholders(sqlFinal: string, values: unknown[]): void {
+  let n = 0
+  const t = sqlFinal.length
+  for (let i = 0; i < t; i++) {
+    const ch = sqlFinal[i]
+    if (ch === "'") {
+      i++
+      while (i < t) {
+        if (sqlFinal[i] === "'") { if (sqlFinal[i + 1] === "'") { i += 2; continue } break }
+        i++
+      }
+      continue
+    }
+    if (ch === '"') { i++; while (i < t && sqlFinal[i] !== '"') i++; continue }
+    if (ch === '-' && sqlFinal[i + 1] === '-') { while (i < t && sqlFinal[i] !== '\n') i++; continue }
+    if (ch === '/' && sqlFinal[i + 1] === '*') { const e = sqlFinal.indexOf('*/', i + 2); i = e < 0 ? t : e + 1; continue }
+    if (ch === '?') n++
+  }
+  if (n !== values.length) {
+    throw new Error(
+      `Os filtros não puderam ser aplicados: o SQL ficou com ${n} lugar(es) para ${values.length} valor(es). ` +
+      'Avise o time de dados (a tradução do SQL mexeu nos filtros).',
+    )
+  }
 }
 
 /** Lê os valores que chegaram no corpo da execução (`params`), sem confiar no formato. */
