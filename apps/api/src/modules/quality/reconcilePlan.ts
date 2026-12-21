@@ -432,6 +432,10 @@ export interface DiagnosisInput {
   identityBy?: string | null
   /** Fora as causas de cima, total, dias e soma de controle bateram. */
   otherwiseMatch?: boolean
+  /** A varredura de exclusões (QLD-06) atende os requisitos deste conjunto. */
+  sweepEligible?: boolean
+  /** A varredura de exclusões já está ligada (delete_sweep_hours > 0). */
+  sweepOn?: boolean
 }
 
 const n = (v: number) => v.toLocaleString('pt-BR')
@@ -519,7 +523,12 @@ function diagnoseCarga(d: DiagnosisInput): string {
     return `O lake tem ${n(dif)} linha(s) que a fonte não tem mais: o mais provável é que tenham sido apagadas lá. ` +
       'A carga incremental traz linhas novas e alteradas, mas não fica sabendo de exclusão. ' +
       'A recarga completa relê a fonte e remove essas linhas.' +
-      (d.lakeDup == null ? ' (Não deu para descartar linha repetida: o conjunto não tem identidade nem soma de controle.)' : '')
+      (d.lakeDup == null ? ' (Não deu para descartar linha repetida: o conjunto não tem identidade nem soma de controle.)' : '') +
+      (d.sweepEligible && !d.sweepOn
+        ? ` Em vez de depender da recarga: este conjunto já tem identidade de uma coluna (${d.identityBy ?? 'o id'}), ` +
+          'então dá para ligar "Remover apagadas na fonte" na regra de atualização dele, e a próxima carga incremental ' +
+          'já tira essas linhas sozinha.'
+        : '')
   }
   if (dif < 0) {
     return `Faltam ${n(-dif)} linha(s) no lake. Costuma ser linha gravada na fonte com ` +

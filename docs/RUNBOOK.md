@@ -365,13 +365,30 @@ Decisão D-QLD-3 do comitê (R4, 30/10/2026). Tela: **Operar › Saúde e qualid
   - a identidade é única na fonte e nenhuma linha fica fora por chave vazia;
   - não houve correção automática dele nos últimos 7 dias.
 
-  Ficam fora os conjuntos `manual`, os pausados, os que estão carregando
-  naquela hora e os **com piso de datas**. Nesses, a recarga respeita o piso e
-  substitui o lake, então apagaria o histórico anterior a ele (QLD-05, aberto). Se a recarga não resolveu, a conferência diz isso numa nota, e o
-  conjunto espera 7 dias (e alguém analisar) antes de nova tentativa. Na tela,
-  essas conferências aparecem como "correção automática". O log do servidor
-  diz quem entrou e quem ficou fora, com o motivo (`[qualidade] correção
-  automática: …`).
+  Ficam fora os conjuntos `manual`, os pausados e os que estão carregando
+  naquela hora. Conjunto **com piso de datas** ("só os últimos N dias" ou
+  "desde") entra normalmente desde 12/2026: antes, a recarga respeitava o piso
+  e substituía o lake inteiro, apagando o histórico anterior a ele (QLD-05);
+  agora a recarga preserva esse histórico (ver "Recarregar tudo" com piso,
+  abaixo), então o piso deixou de impedir a correção automática. Se a recarga
+  não resolveu, a conferência diz isso numa nota, e o conjunto espera 7 dias
+  (e alguém analisar) antes de nova tentativa. Na tela, essas conferências
+  aparecem como "correção automática". O log do servidor diz quem entrou e
+  quem ficou fora, com o motivo (`[qualidade] correção automática: …`).
+- **"Recarregar tudo" num conjunto com piso não apaga o histórico** (12/2026,
+  QLD-05, `modules/sync/ingest.ts`): um conjunto com piso de datas
+  (`sync_since`/`sync_since_days`) só relê da fonte as linhas dentro do piso
+  quando recarrega — é assim que o piso evita pesar na fonte. Antes disso, a
+  recarga completa trocava TODOS os arquivos parquet do lake pelos recém-lidos,
+  então o histórico anterior ao piso, que nunca foi relido, era apagado junto.
+  Agora, antes de trocar os arquivos, a recarga primeiro regrava à parte (em
+  parquet) as linhas antigas que a releitura não poderia ter trazido de volta —
+  as que ficam fora do piso pelas DUAS chaves incrementais, quando o conjunto
+  tem duas (uma linha criada antes do piso mas editada depois é pega pela
+  segunda chave, então não entra nesse arquivo preservado, evitando duplicar).
+  Datasets que antes ficavam de fora da recarga por terem piso
+  (`contract_assignment_activations`, `db_native_login`) podem ser recarregados
+  com segurança agora.
 
 **Verificações contínuas (D-QLD-2 A)** — sem consultar a fonte, estado em
 `dataset_checks`, alerta só na troca de estado (passou a falhar / voltou):

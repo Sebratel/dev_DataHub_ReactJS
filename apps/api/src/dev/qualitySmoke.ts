@@ -255,6 +255,15 @@ console.log('\n── diagnóstico da divergência ──')
   })
   check('lake a mais sem repetidas: apagadas na fonte, recarga resolve',
     /apagadas/.test(d({ lakeRows: 455 })) && /recarga completa/.test(d({ lakeRows: 455 })) && d({ lakeRows: 455 }).includes('355'))
+  // QLD-06: quando a varredura de exclusões atende os requisitos deste
+  // conjunto e ainda está desligada, o diagnóstico sugere ligá-la, em vez de
+  // só explicar o problema e mandar depender da recarga toda vez.
+  check('lake a mais, varredura elegível e desligada: sugere ligar',
+    /ligar "Remover apagadas na fonte"/.test(d({ lakeRows: 455, sweepEligible: true, sweepOn: false, identityBy: 'id' })))
+  check('lake a mais, varredura já ligada: não repete a sugestão',
+    !/ligar "Remover apagadas na fonte"/.test(d({ lakeRows: 455, sweepEligible: true, sweepOn: true })))
+  check('lake a mais, varredura inelegível (ex.: identidade de várias colunas): não sugere',
+    !/ligar "Remover apagadas na fonte"/.test(d({ lakeRows: 455, sweepEligible: false, sweepOn: false })))
   check('lake a mais POR repetidas: diz quantas e por qual chave',
     d({ lakeRows: 110, lakeDup: 10 }).includes('10 linha(s) repetida(s) (mesmo id)'))
   check('repetidas sem identidade: manda definir a identidade (senão volta)',

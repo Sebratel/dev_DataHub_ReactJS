@@ -615,6 +615,9 @@ async function runSync(datasetId: string): Promise<string> {
   // Checkpoint de cancelamento (entre lotes).
   const checkCancel = () => { if (cancelRequested.has(datasetId)) throw new SyncCancelled() }
   runningDatasetId = datasetId
+  // Hoisted para fora do bloco incremental (QLD-05): a recarga completa com
+  // piso precisa dele depois, na hora de decidir o que preservar no lake.
+  let floor: string | null = null
 
   try {
     if (def.kind === 'http') {
@@ -643,7 +646,7 @@ async function runSync(datasetId: string): Promise<string> {
       // partir de 01/01/2025") ou RELATIVA ("últimos N dias"), esta resolvida
       // agora, a cada execução. A relativa é o que torna "tudo que foi criado
       // ou editado hoje" expressável sem alguém reeditar a data à mão.
-      const floor: string | null = ds.sync_since != null
+      floor = ds.sync_since != null
         ? String(ds.sync_since)
         : ds.sync_since_days != null
           ? timestampLocal(new Date(Date.now() - Number(ds.sync_since_days) * 86_400_000))
@@ -907,7 +910,47 @@ async function runSync(datasetId: string): Promise<string> {
         descartaParte(parte)
         throw e
       }
-      if (replaceParts) clearParquet(dir, parte.final)
+      // QLD-05: com piso configurado, a recarga completa só RELÊ a fonte a
+      // partir do piso (de propósito — reler a fonte inteira toda vez que
+      // alguém aperta "Recarregar tudo" martelaria a fonte sem necessidade).
+      // Antes desta correção, `clearParquet` então apagava TODO o lake e
+      // ficava só com o que esta execução leu — o histórico anterior ao piso,
+      // que não veio de novo porque o piso não deixa, simplesmente sumia.
+      // Agora, antes de limpar, separamos das partes antigas só as linhas que
+      // esta execução NÃO relê de jeito nenhum (chave(s) incremental(is)
+      // abaixo do piso) e as preservamos num arquivo à parte — o resto
+      // (reseletor >= piso) já está coberto pela parte recém-escrita.
+      if (replaceParts && floor != null) {
+        const piso = floor // const local: `lit` fecha sobre ela, e o `let floor` não narrowa dentro do closure
+        const antigos = listParquet(dir).filter((f) => f !== parte.final)
+        const key1 = (fields as { key: string; type: string }[]).find((f) => f.key === ds.incremental_key)
+        if (antigos.length && key1) {
+          const key2 = ds.incremental_key_2
+            ? (fields as { key: string; type: string }[]).find((f) => f.key === ds.incremental_key_2)
+            : null
+          const lit = (t: string) => (t === 'date' ? `cast(${sqlit(piso)} as timestamp)` : `cast(${sqlit(piso)} as double)`)
+          const col1 = ident(key1.key)
+          const cond2 = key2 ? ` and (${ident(key2.key)} is null or ${ident(key2.key)} < ${lit(key2.type)})` : ''
+          const where = `${col1} < ${lit(key1.type)}${cond2}`
+          const preservado = partEmEscrita(dir, `${run.id}-piso`)
+          try {
+            const fonteAntiga = antigos.map((f) => sqlit(f.replace(/\\/g, '/'))).join(', ')
+            await duckQuery(
+              `copy (select * from read_parquet([${fonteAntiga}]) where ${where}) ` +
+              `to '${preservado.tmpDuck}' (format parquet, compression zstd)`,
+            )
+            concluiParte(preservado)
+            clearParquet(dir, [parte.final, preservado.final])
+          } catch (e) {
+            descartaParte(preservado)
+            throw e
+          }
+        } else {
+          clearParquet(dir, parte.final)
+        }
+      } else if (replaceParts) {
+        clearParquet(dir, parte.final)
+      }
 
       // UPSERT no lake. Sem isto, a linha reeditada CONVIVE com a versão antiga
       // (o incremental acrescenta uma parte e nada remove a anterior), e as duas

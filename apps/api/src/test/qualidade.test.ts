@@ -7,9 +7,11 @@
 //
 // É a reconciliação fonte × lake (T-QLD-01/02, QLD-02) feita em laboratório,
 // onde dá para PROVOCAR os riscos silenciosos que em produção só aparecem
-// quando alguém estranha um número: linha perdida no keyset (QLD-01),
-// duplicada pela folga (QLD-03), histórico cortado na recarga (QLD-05) e
-// exclusão que não chega (QLD-06). Fraqueza aberta = `todo` com o ID dela.
+// quando alguém estranha um número: linha perdida no keyset (QLD-01, corrigido
+// em 12/2026), duplicada pela folga (QLD-03) e exclusão que não chega
+// (QLD-06, corrigido em 12/2026). Histórico cortado na recarga com piso
+// (QLD-05) também foi corrigido em 12/2026. Fraqueza aberta = `todo` com o
+// ID dela.
 // ─────────────────────────────────────────────────────────────────────────
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -244,9 +246,7 @@ describe('QLD-06 exclusão na fonte', () => {
 })
 
 describe('QLD-05 recarga com piso', () => {
-  it('QLD-05 "Recarregar tudo" num conjunto com piso não corta o histórico já acumulado', {
-    todo: 'QLD-05: a recarga zera o watermark mas respeita o piso — 60 dias acumulados viram 30, e a tela diz "lido inteiro".',
-  }, async () => {
+  it('QLD-05 "Recarregar tudo" num conjunto com piso não corta o histórico já acumulado', async () => {
     // 60 dias de histórico, todos lidos enquanto ainda não havia piso…
     await fonteDb.query(`create table fonte.leituras as
       select g as id, (now() - (g || ' days')::interval)::timestamp as criado_em from generate_series(1, 60) g`)
@@ -260,6 +260,38 @@ describe('QLD-05 recarga com piso', () => {
     assert.equal(cfg.status, 200, JSON.stringify(cfg.body))
     await syncAndWait(ds.id, 'reload')
     assert.equal(await lakeCount(ds.slug), 60, 'histórico anterior ao piso foi apagado pela recarga')
+    // As 30 linhas mais recentes vieram FRESCAS desta recarga, não só sobraram
+    // de antes — conferido pela soma de controle batendo com a fonte inteira.
+    const lakeSoma = (await lakeRows(ds.slug)).reduce((s, r) => s + Number(r.id), 0)
+    const fonteSoma = Number((await fonteDb.query('select sum(id) s from fonte.leituras')).rows[0].s)
+    assert.equal(lakeSoma, fonteSoma, 'soma de controle não bate: alguma linha sumiu ou duplicou na recarga com piso')
+  })
+
+  it('QLD-05 linha criada ANTES do piso mas editada DEPOIS não fica duplicada (duas chaves + piso)', async () => {
+    // 60 dias de histórico com duas chaves (criado_em e modificado_em) — a
+    // linha 50 foi criada há 50 dias (antes do piso de 30) mas editada ontem
+    // (dentro do piso): a passada por modificado_em vai trazê-la de novo.
+    await fonteDb.query(`create table fonte.chamados_piso as
+      select g as id,
+             (now() - (g || ' days')::interval)::timestamp as criado_em,
+             case when g = 50 then (now() - interval '1 day')::timestamp
+                  else (now() - (g || ' days')::interval)::timestamp end as modificado_em,
+             case when g = 50 then 'reaberto' else 'fechado' end as status
+        from generate_series(1, 60) g`)
+    const ds = await publishSource(conn, 'chamados_piso', {
+      syncMode: 'incremental', incrementalKey: 'criado_em', incrementalKey2: 'modificado_em', dedupeKeys: ['id'],
+    })
+    await syncAndWait(ds.id)
+    assert.equal(await lakeCount(ds.slug), 60)
+    const cfg = await as('master').patch(`/api/v1/datasets/${ds.id}/sync-config`, {
+      syncMode: 'incremental', incrementalKey: 'criado_em', incrementalKey2: 'modificado_em', dedupeKeys: ['id'], syncSinceDays: 30,
+    })
+    assert.equal(cfg.status, 200, JSON.stringify(cfg.body))
+    await syncAndWait(ds.id, 'reload')
+    assert.equal(await lakeCount(ds.slug), 60, 'histórico anterior ao piso foi apagado pela recarga')
+    const linha50 = (await lakeRows(ds.slug)).filter((r) => Number(r.id) === 50)
+    assert.equal(linha50.length, 1, 'a linha 50 (criada antes do piso, editada depois) ficou duplicada: preservada E relida')
+    assert.equal(linha50[0].status, 'reaberto', 'a recarga não trouxe a edição recente da linha 50')
   })
 })
 
