@@ -1,5 +1,7 @@
 // Sistema de diálogos global — substitui window.confirm/prompt nativos por
-// popups no padrão visual do app. Uso via hooks que retornam Promise:
+// popups no padrão visual do app. NUNCA use alert/confirm/prompt do navegador:
+// saem com o nome do domínio ("Uma página incorporada em … diz"), sem tema,
+// sem explicação e bloqueando a aba. O CI barra (scripts/sem-popup-nativo.mjs). Uso via hooks que retornam Promise:
 //   const confirm = useConfirm()
 //   if (!(await confirm({ message: 'Excluir?', danger: true }))) return
 //   const prompt = usePrompt()
@@ -17,6 +19,8 @@ interface ConfirmOpts {
 }
 interface PromptOpts {
   title?: string
+  /** Uma ou duas frases sobre o que acontece ao confirmar. */
+  message?: string
   label?: string
   placeholder?: string
   initial?: string
@@ -101,6 +105,9 @@ export function DialogProvider({ children }: { children: ReactNode }) {
             <h2 className="font-semibold">{promptState.title ?? 'Informe um valor'}</h2>
             <button onClick={() => closePrompt(null)} className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"><X size={17} /></button>
           </div>
+          {promptState.message && (
+            <p className="mb-3 whitespace-pre-line text-sm leading-relaxed text-zinc-500">{promptState.message}</p>
+          )}
           {promptState.label && <span className="mb-1 block text-xs text-zinc-500">{promptState.label}</span>}
           <input
             autoFocus

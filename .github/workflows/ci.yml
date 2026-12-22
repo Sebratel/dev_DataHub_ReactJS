@@ -170,6 +170,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Sem popup nativo (alert/confirm/prompt) no front
+        run: node apps/web/scripts/sem-popup-nativo.mjs
       - name: Typecheck e build do front
         run: npm run build --workspace apps/web
 

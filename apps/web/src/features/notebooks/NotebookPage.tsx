@@ -21,7 +21,7 @@ import type {
 } from '@datahub/shared'
 import { notebookParamsUsed } from '@datahub/shared'
 import { api, apiBlob, ApiError } from '@/lib/api'
-import { useConfirm } from '@/components/Dialogs'
+import { useConfirm, usePrompt } from '@/components/Dialogs'
 import { useAuthStore } from '@/store/authStore'
 import { Card, CardHead } from '@/components/ui/Card'
 import { Pill } from '@/components/ui/Pill'
@@ -53,6 +53,7 @@ export default function NotebookPage() {
   const { slug = '' } = useParams()
   const navigate = useNavigate()
   const confirm = useConfirm()
+  const prompt = usePrompt()
   const myEmail = useAuthStore((s) => s.user)?.email
   const amAdmin = !!useAuthStore((s) => s.user)?.roles?.includes('admin')
   const [nb, setNb] = useState<Notebook | null>(null)
@@ -377,7 +378,15 @@ export default function NotebookPage() {
   }
 
   async function materialize(cell: NotebookCell) {
-    const name = window.prompt('Nome do conjunto a criar a partir desta célula:')
+    const name = await prompt({
+      title: 'Materializar como conjunto',
+      message: 'O resultado desta célula vira um conjunto calculado no catálogo: com linhagem, '
+        + 'permissão e atualização diária, e pronto para painéis, APIs e modelos. '
+        + 'O conjunto abre numa aba nova assim que for criado.',
+      label: 'Nome do conjunto',
+      placeholder: 'Ex.: Clientes ativos por plano',
+      confirmLabel: 'Criar conjunto',
+    })
     if (!name?.trim()) return
     setMaterializing(cell.id)
     try {
