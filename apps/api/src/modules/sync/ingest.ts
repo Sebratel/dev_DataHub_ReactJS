@@ -85,6 +85,60 @@ export function normalizaWatermark(mark: string | null): string | null {
   return Number.isNaN(t.getTime()) ? mark : timestampLocal(t)
 }
 
+// ── Carga completa pela identidade (ver runSync) ─────────────────────────
+/** a > b, como número (chave numérica) ou como texto de data AAAA-MM-DD hh:mm:ss. */
+export function maiorQue(a: string, b: string, ehData: boolean): boolean {
+  if (!ehData) {
+    const x = Number(a)
+    const y = Number(b)
+    if (Number.isFinite(x) && Number.isFinite(y)) return x > y
+  }
+  return a > b
+}
+
+/**
+ * Marcador de uma chave depois de ler a tabela inteira pela identidade.
+ * Data: o MENOR entre o maior valor visto e a hora da fonte no início da
+ * leitura — linha editada durante a leitura (que leva horas) volta na
+ * incremental seguinte, em vez de ficar atrás do corte. Sem nenhum valor
+ * visto, a hora do início: marcador vazio faria a próxima execução ser outra
+ * carga completa. Número: o maior visto (hora não se compara com número).
+ */
+export function marcadorDaCargaPorIdentidade(
+  maiorVisto: string | null, inicioNaFonte: string | null, ehData: boolean,
+): string | null {
+  if (!ehData) return maiorVisto
+  if (maiorVisto == null) return inicioNaFonte
+  if (inicioNaFonte == null) return maiorVisto
+  return maiorVisto < inicioNaFonte ? maiorVisto : inicioNaFonte
+}
+
+/**
+ * Piso ("publicar a partir de") como literal SQL para a fonte, ou null quando
+ * não tem forma segura — aí a carga segue o caminho antigo. Só data
+ * (AAAA-MM-DD[ hh:mm[:ss]]) ou número: nada que possa fechar aspas.
+ */
+export function literalDoPiso(floor: string): string | null {
+  const t = floor.trim()
+  if (/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?)?$/.test(t)) return `'${t}'`
+  if (/^-?\d+(\.\d+)?$/.test(t)) return t
+  return null
+}
+
+/** Hora da FONTE (relógio e fuso da sessão de lá), no formato dos marcadores. */
+async function horaDaFonte(connectionId: string, kind: string): Promise<string | null> {
+  try {
+    const sql = kind === 'mysql'
+      ? `select date_format(now(), '%Y-%m-%d %H:%i:%s') as t`
+      : `select to_char(localtimestamp, 'YYYY-MM-DD HH24:MI:SS') as t`
+    const { rows } = await querySource(connectionId, sql)
+    return rows[0]?.t != null ? String(rows[0].t) : null
+  } catch (e) {
+    console.warn(`[sync] hora da fonte ${connectionId} indisponível: ${(e as Error).message}`)
+    return null
+  }
+}
+
 // Progresso ao vivo: grava o parcial em sync_runs.rows a cada lote. O painel de
 // sync já lê essa coluna a cada 2s, então o contador sobe na tela em vez de
 // ficar em 0 até o fim. Não-fatal: um erro aqui não derruba a sincronização.
@@ -672,7 +726,16 @@ async function runSync(datasetId: string): Promise<string> {
       // UMA passada keyset sobre UMA chave: WHERE key {>|>=} $bound ORDER BY key
       // LIMIT n — nunca OFFSET. Escreve no MESMO JSONL das demais (as passadas
       // somam) e devolve o watermark novo da sua chave.
-      const keysetPass = async (exposedKey: string, storedWatermark: string | null): Promise<string | null> => {
+      const keysetPass = async (
+        exposedKey: string, storedWatermark: string | null,
+        // Quem quer olhar as linhas gravadas (a carga pela identidade tira
+        // delas o maior created/modified). Não muda o que a passada faz.
+        aoGravar?: (rows: Record<string, unknown>[]) => void,
+        // Condição a mais no WHERE (já montada, sem parâmetro): o piso da
+        // carga pela identidade. Nunca recebe texto vindo de fora sem passar
+        // por literalDoPiso.
+        filtro?: string,
+      ): Promise<string | null> => {
         const field = fields.find((f) => f.key === exposedKey)
         const keyCol = field?.source_column ?? exposedKey
         const isDate = String(field?.type) === 'date'
@@ -693,9 +756,9 @@ async function runSync(datasetId: string): Promise<string> {
           // "null" como watermark — e o lote seguinte compara data com o texto
           // 'null'. Linha de chave nula não se perde: ela entra pela OUTRA
           // passada (é exatamente o caso do modified vazio).
-          const where = cursor
+          const where = (cursor
             ? `where ${q(keyCol)} is not null and ${q(keyCol)} ${cursor.op} ${ph}`
-            : `where ${q(keyCol)} is not null`
+            : `where ${q(keyCol)} is not null`) + (filtro ? ` and (${filtro})` : '')
           const sql = `select ${cols} from ${from} ${where} order by ${q(keyCol)} limit ${batchSize}`
           const { rows } = await querySource(String(ds.connection_id), sql, cursor ? [cursor.val] : [])
           // Os drivers entregam data como TEXTO (MySQL por `dateStrings`,
@@ -747,6 +810,7 @@ async function runSync(datasetId: string): Promise<string> {
               'chave única (ex.: id).',
             )
           }
+          aoGravar?.(escrever)
           for (const row of escrever) await write(jsonLine(coerce(row)))
           total += escrever.length
           lidasNestaPassada += escrever.length
@@ -769,9 +833,68 @@ async function runSync(datasetId: string): Promise<string> {
       // ordena pela SUA coluna e continua indexada. Elas se sobrepõem de
       // propósito (linha criada E editada na janela vem nas duas); quem resolve
       // a repetição é a compactação por dedupe_keys, mais abaixo.
-      newWatermark = await keysetPass(String(ds.incremental_key), normalizaWatermark(newWatermark))
-      if (ds.incremental_key_2) {
-        newWatermark2 = await keysetPass(String(ds.incremental_key_2), normalizaWatermark(newWatermark2))
+      //
+      // EXCEÇÃO: carga completa (sem marcador nenhum; com ou sem piso) de conjunto
+      // com identidade numérica única (dedupe_keys = [id]). Aí a tabela é lida
+      // UMA vez, pela identidade, e os marcadores de cada chave saem das linhas
+      // lidas. Motivo (23/12/2026): erp.financial_receivable_titles tem 18 GB e
+      // NENHUM índice em created/modified, e o dono do banco não permite criar.
+      // Cada lote "order by modified" virava varredura + ordenação da tabela
+      // inteira (EXPLAIN: Parallel Seq Scan + Sort) — ~350 lotes × 2 passadas =
+      // ~700 varreduras de 18 GB, e cada uma estourava o tempo limite. Pelo id,
+      // que é a chave primária, cada lote é uma leitura de índice.
+      //
+      // O marcador não pode ser simplesmente o maior valor visto: a leitura
+      // leva horas, e uma linha JÁ LIDA que for editada no meio teria
+      // modified menor que o de outra lida depois — e ficaria para trás do
+      // corte. Então o marcador é o menor entre "maior visto" e a hora da FONTE
+      // no início da leitura (marcadorDaCargaPorIdentidade). A incremental
+      // seguinte relê o que mudou desde o início, e a compactação por
+      // identidade resolve a repetição.
+      const identidade = ((ds.dedupe_keys as string[] | null) ?? []).filter(Boolean)
+      const campoId = identidade.length === 1
+        ? fields.find((f) => f.key === identidade[0] && String(f.type) === 'number')
+        : undefined
+      // Com piso ("alterados desde 2023"), a leitura pela identidade leva o piso
+      // como filtro — `modified >= piso or created >= piso`, exatamente a união
+      // das duas passadas por data. O Postgres anda pelo índice do id e
+      // descarta o que fica abaixo do piso no caminho: sem ordenar nada.
+      const piso = floor == null ? null : literalDoPiso(floor)
+      const pelaIdentidade = replaceParts && (floor == null || piso != null) && !!campoId &&
+        campoId.key !== ds.incremental_key && campoId.key !== ds.incremental_key_2
+      if (pelaIdentidade) {
+        const inicioNaFonte = await horaDaFonte(String(ds.connection_id), def.kind)
+        const chaves = [String(ds.incremental_key), ...(ds.incremental_key_2 ? [String(ds.incremental_key_2)] : [])]
+        const ehData = new Map(chaves.map((k) => [k, String(fields.find((f) => f.key === k)?.type) === 'date']))
+        const maiores = new Map<string, string>()
+        const texto = (v: unknown) => (v instanceof Date ? timestampLocal(v) : String(v))
+        const colDe = (k: string) => q(String(fields.find((f) => f.key === k)?.source_column ?? k))
+        // + as linhas de chave(s) toda(s) vazia(s), que o caminho antigo lê
+        // sem piso na passada de "chave vazia".
+        const filtroPiso = piso == null
+          ? undefined
+          : [...chaves.map((k) => `${colDe(k)} >= ${piso}`), `(${chaves.map((k) => `${colDe(k)} is null`).join(' and ')})`].join(' or ')
+        await keysetPass(String(campoId!.key), null, (rows) => {
+          for (const row of rows) {
+            for (const k of chaves) {
+              const v = row[k]
+              if (v === null || v === undefined || v === '') continue
+              const t = texto(v)
+              const atual = maiores.get(k)
+              if (atual === undefined || maiorQue(t, atual, ehData.get(k)!)) maiores.set(k, t)
+            }
+          }
+        }, filtroPiso)
+        newWatermark = marcadorDaCargaPorIdentidade(maiores.get(chaves[0]) ?? null, inicioNaFonte, ehData.get(chaves[0])!)
+        if (ds.incremental_key_2) {
+          newWatermark2 = marcadorDaCargaPorIdentidade(maiores.get(chaves[1]) ?? null, inicioNaFonte, ehData.get(chaves[1])!)
+        }
+        console.info(`[sync] ${ds.slug}: carga completa pela identidade "${campoId!.key}" (marcadores ${newWatermark} / ${newWatermark2 ?? '-'})`)
+      } else {
+        newWatermark = await keysetPass(String(ds.incremental_key), normalizaWatermark(newWatermark))
+        if (ds.incremental_key_2) {
+          newWatermark2 = await keysetPass(String(ds.incremental_key_2), normalizaWatermark(newWatermark2))
+        }
       }
 
       // Linha de chave vazia (criado_em E modified nulos, por exemplo): as duas
@@ -784,7 +907,9 @@ async function runSync(datasetId: string): Promise<string> {
       // e por paginação OFFSET (não há cursor para ordenar), as linhas cuja(s)
       // chave(s) estão vazias — sem isso elas ficam de fora do lake para
       // sempre, mesmo depois de qualquer recarga.
-      if (replaceParts) {
+      // A carga pela identidade já leu TODAS as linhas, inclusive as de chave
+      // vazia: repetir aqui seria mais uma varredura sem índice.
+      if (replaceParts && !pelaIdentidade) {
         const key2Col = ds.incremental_key_2
           ? fields.find((f) => f.key === ds.incremental_key_2)?.source_column ?? ds.incremental_key_2
           : null

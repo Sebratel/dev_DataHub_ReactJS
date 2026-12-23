@@ -71,6 +71,27 @@ Ex.: tabela de milhões de linhas com colunas `id` e `modified`.
    ) where rn = 1
    ```
 
+### Chave incremental SEM índice na fonte (desde 23/12/2026)
+
+Caso real: `erp.financial_receivable_titles` (ERP, 18 GB, 17 mi de linhas) não
+tem índice em `created`/`modified`, e o dono do banco não permite criar. Cada lote
+`order by modified` virava varredura + ordenação da tabela inteira e estourava o
+tempo limite (`canceling statement due to statement timeout`).
+
+- **Carga completa** (primeira carga ou **Recarregar tudo**): se a **identidade** do conjunto (`dedupe_keys`) for UMA coluna
+  numérica (ex.: `id`, a chave primária), a tabela é lida **uma vez só, pela
+  identidade**, que tem índice. Os marcadores de `modified`/`created` saem das
+  linhas lidas, limitados à hora da fonte no início da leitura — o que mudar
+  durante a carga volta na incremental seguinte. O log mostra
+  `carga completa pela identidade "id"`.
+- **Incremental** (diária): continua por `modified`/`created`, uma varredura da
+  tabela por chave. Para caber, o ERP tem tempo limite próprio:
+  `DB_ELLEVEN_STATEMENT_TIMEOUT_MS` (padrão 15 min no compose). Rode fora do
+  horário de pico.
+- "Publicar a partir de" continua valendo: vira filtro na leitura pela
+  identidade (`modified >= piso or created >= piso`, mais as linhas com as duas
+  vazias), o mesmo conjunto que as duas passadas por data liam.
+
 ---
 
 ## 3. Parar uma sincronização
@@ -148,6 +169,7 @@ Para deixar a ingestão mais gentil: lote menor + pausa maior (ex.:
 | `SYNC_MAX_ROWS` | `0` (off) | Disjuntor anti-fuga (recomenda-se definir) |
 | `SYNC_STAGING_DIR` | `<lake>/.staging` | Onde fica o JSONL temporário |
 | `SOURCE_STATEMENT_TIMEOUT_MS` | `120000` | Teto de consulta nas fontes (PG e MySQL) |
+| `<PREFIXO>_STATEMENT_TIMEOUT_MS` | — (ERP: `900000`) | Teto de consulta de UMA fonte fixa, vence o global. Ex.: `DB_ELLEVEN_STATEMENT_TIMEOUT_MS`. Precisa estar no `docker-compose.yml` |
 | `DUCK_MEMORY_LIMIT` | `2GB` | Memória do motor de consulta |
 | `DUCK_THREADS` | `4` | Threads do motor |
 | `DUCK_QUERY_TIMEOUT_MS` | `30000` | Timeout de consulta interativa |

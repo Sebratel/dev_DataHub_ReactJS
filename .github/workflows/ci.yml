@@ -74,7 +74,7 @@ jobs:
                    lake:smoke export:smoke public-query:smoke staging:smoke tz:smoke \
                    autotune:smoke derived:smoke sqlconfig:smoke databricks:smoke ml:smoke \
                    queue:smoke connboot:smoke quality:smoke agent:smoke mariadb:smoke \
-                   notebook-params:smoke; do
+                   notebook-params:smoke identity-load:smoke; do
             echo "::group::$s"
             npm run "$s"
             echo "::endgroup::"
