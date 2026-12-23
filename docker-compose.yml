@@ -163,6 +163,10 @@ services:
       DB_ELLEVEN_PASSWORD: ${DB_ELLEVEN_PASSWORD:-}
       DB_ELLEVEN_PORT: ${DB_ELLEVEN_PORT:-5432}
       DB_ELLEVEN_SSL: ${DB_ELLEVEN_SSL:-}
+      # Teto de consulta só do ERP (vence SOURCE_STATEMENT_TIMEOUT_MS). 15 min:
+      # financial_receivable_titles não tem índice em created/modified e a
+      # incremental varre a tabela (18 GB) uma vez por chave. Ver pools.ts.
+      DB_ELLEVEN_STATEMENT_TIMEOUT_MS: ${DB_ELLEVEN_STATEMENT_TIMEOUT_MS:-900000}
       DB_RADIUS_HOST: ${DB_RADIUS_HOST:-}
       DB_RADIUS_DATABASE: ${DB_RADIUS_DATABASE:-}
       DB_RADIUS_USER: ${DB_RADIUS_USER:-}

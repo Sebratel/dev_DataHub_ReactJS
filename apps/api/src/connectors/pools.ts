@@ -23,6 +23,20 @@ function requireConfigured(def: ConnectorDef): void {
   }
 }
 
+// Teto por consulta DESTA fonte. `<PREFIXO>_STATEMENT_TIMEOUT_MS` (ex.:
+// DB_ELLEVEN_STATEMENT_TIMEOUT_MS) vence o global SOURCE_STATEMENT_TIMEOUT_MS.
+//
+// Existe por causa do ERP (23/12/2026): erp.financial_receivable_titles tem
+// 18 GB e nenhum índice em created/modified, e o dono do banco não permite
+// criar. A incremental diária (`where modified > x order by modified`) vira
+// uma varredura da tabela por passada, que não cabe nos 120 s globais. Subir o
+// global soltaria TODAS as fontes; aqui sobe só a que precisa. A carga
+// COMPLETA dessa tabela não depende disto: ela lê pela identidade (ingest.ts).
+export function statementTimeoutMs(def: ConnectorDef): number {
+  const proprio = Number(env(def, 'STATEMENT_TIMEOUT_MS'))
+  return def.envPrefix && Number.isFinite(proprio) && proprio > 0 ? proprio : config.sources.statementTimeoutMs
+}
+
 // Resolve os parâmetros de conexão: fontes GERENCIADAS trazem `config` (senha já
 // descriptografada em memória); fontes FIXAS leem do .env pelo prefixo.
 function resolveConfig(def: ConnectorDef, defaultPort: number) {
@@ -117,7 +131,7 @@ function getPgPool(def: ConnectorDef): pg.Pool {
     ssl: c.ssl ? { rejectUnauthorized: false } : false,
     max: 3,
     connectionTimeoutMillis: 15_000,
-    statement_timeout: config.sources.statementTimeoutMs,
+    statement_timeout: statementTimeoutMs(def),
     types: textoParaDatas,
   })
   // Fuso da sessão por CONEXÃO, e não pelo parâmetro `options` do handshake:
@@ -175,7 +189,7 @@ function getMysqlPool(def: ConnectorDef): mysql.Pool {
   // statement_timeout como o Postgres). MySQL usa max_execution_time (ms, só
   // SELECT); MariaDB usa max_statement_time (segundos). Setamos as duas em cada
   // nova conexão e ignoramos o erro da variável que não existir no servidor.
-  const ms = config.sources.statementTimeoutMs
+  const ms = statementTimeoutMs(def)
   const sec = Math.max(1, Math.ceil(ms / 1000))
   type RawConn = { query: (sql: string, cb: (err: unknown) => void) => void }
   ;(pool as unknown as { on(ev: 'connection', cb: (c: RawConn) => void): void }).on(
