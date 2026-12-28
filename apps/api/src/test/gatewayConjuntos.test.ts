@@ -65,6 +65,22 @@ describe('Gateway › Conjuntos', () => {
     assert.equal(r.body.datasets[0].slug, 'gw-lido', 'o mais lido vem primeiro')
   })
 
+  it('editar o escopo do token grava a lista inteira (1 e vários conjuntos)', async () => {
+    // Defeito de 28/12/2026 no MariaDB: o PATCH com datasetSlugs falhava com
+    // "Operand should contain 1 column(s)" (vários) ou CONSTRAINT dataset_slugs
+    // (um só). Os testes só editavam `revoked`, então ninguém via.
+    const lista = await as('admin').get('/api/v1/credentials')
+    const t = (lista.body.credentials as any[]).find((c) => c.name === 'TESTE-COMITE token sem escopo')
+    for (const escopo of [['gw-lido', 'gw-so-api'], ['gw-fora'], ['gw-lido', 'gw-so-api', 'gw-fora']]) {
+      const r = await as('admin').patch(`/api/v1/credentials/${t.id}`, { datasetSlugs: escopo })
+      assert.equal(r.status, 200, JSON.stringify(r.body))
+      assert.deepEqual(r.body.credential.dataset_slugs, escopo)
+    }
+    const r = await as('admin').patch(`/api/v1/credentials/${t.id}`, { datasetSlugs: [] })
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    assert.deepEqual(r.body.credential.dataset_slugs, [], 'volta a ler tudo')
+  })
+
   it('token revogado sai de "quem pode ler", e só admin vê a lista', async () => {
     const lista = await as('admin').get('/api/v1/credentials')
     const t = (lista.body.credentials as any[]).find((c) => c.name === 'TESTE-COMITE Power BI Financeiro')

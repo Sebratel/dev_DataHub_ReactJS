@@ -289,7 +289,13 @@ function findTop(a: Tok[], s: number, e: number, f: (t: Tok, j: number) => boole
 interface CastTarget { sql: string | null; param?: ParamKind; hint?: Hint }
 function castTarget(type: string, sql: string): CastTarget {
   const t = type.toLowerCase().replace(/\s+/g, ' ').replace(/\(.*\)/, '').trim()
-  if (t.endsWith('[]')) return { sql: null, param: 'list' }
+  // Array como VALOR ($3::text[] num SET, num coalesce…) vai como JSON: é o
+  // que a coluna de array é no MariaDB. Renderizar como lista ('a', 'b')
+  // gravava texto solto (1 item → CHECK json_valid falha) ou uma tupla (2+ →
+  // "Operand should contain 1 column(s)") — editar o escopo de um token
+  // quebrava assim (28/12/2026). Dentro de = any(…) / <> all(…) o passAnyAll
+  // roda depois e troca para lista, que é o IN de que ele precisa.
+  if (t.endsWith('[]')) return { sql: null, param: 'json' }
   switch (t) {
     case 'int': case 'integer': case 'int4': case 'int2': case 'smallint':
       return { sql: 'SIGNED', param: 'int', hint: 'int' }
