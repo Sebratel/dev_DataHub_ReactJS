@@ -48,6 +48,9 @@ igual('= any($1::uuid[]) vira IN lista', 'select id from datasets where id = any
   'select id from datasets where id IN <list:0>')
 igual('<> all($2) vira NOT IN', 'delete from dataset_fields where dataset_id = $1 and key <> all($2::text[])',
   'delete from dataset_fields where dataset_id = <value:0> and "key" NOT IN <list!:1>')
+igual('array como valor vira JSON (não lista)',
+  'update api_credentials set dataset_slugs = coalesce($3::text[], dataset_slugs) where tenant_id = $1',
+  'update api_credentials set dataset_slugs = coalesce(<json:2>, dataset_slugs) where tenant_id = <value:0>')
 igual('valor = any(coluna array)', 'select 1 from api_credentials c where $2 = any(c.dataset_slugs)',
   'select 1 AS "?column?" from api_credentials c where JSON_CONTAINS(c.dataset_slugs, JSON_QUOTE(<value:1>))')
 
